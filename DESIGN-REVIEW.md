@@ -1,0 +1,23 @@
+# HomeTunnel menu bar review
+
+**Overall rating after revision — Good.** The menu lets a MacBook owner check and change the home route in one place. The day and night landscape makes the state recognizable, and the text and native switch remain usable without interpreting the illustration.
+
+Reviewed SwiftUI and AppKit source, the supplied image, new renders, and the live menu on macOS 27.2.1. Guideline references below use the local Apple Design skill at revision `244c446`.
+
+## Findings and changes
+
+| Priority | Observation and change | Reference |
+| --- | --- | --- |
+| Critical, fixed | The public IP and footer text measured 3.07:1 against the original light preview. System label color at 78% opacity now gives 5.40:1 in light and 8.05:1 in dark. Increased Contrast uses full strength. The guideline for this size is 4.5:1. | `accessibility.md › Vision` — “Strive to meet color contrast minimum standards.” See `Panel.swift:20`. |
+| High, fixed | The copy action was only as tall as its text. It now shares a 30 pt minimum height and hover feedback with Settings and Quit. The macOS guideline gives 28 × 28 pt as the default control size. | `accessibility.md › Mobility`, `Panel.swift:169–176` |
+| High, fixed | The full-size popover ignored the system safe area and clipped all four edges. AppKit now positions the whole SwiftUI host inside its visible content rectangle. The 8 pt inset between the 20 pt frame and 12 pt artwork corners follows the requested design. | `App.swift` popover setup and `checkPanel()`, `Panel.swift` layout |
+| Medium, fixed | A green online dot could appear while the route was off. Only the routing state gets a colored indicator now. Device availability and latency stay on the device row. | `toggles.md › Best practices` — “Make sure the visual differences in a toggle’s state are obvious.” |
+| Low, fixed | Row icons and labels now share columns. One divider separates information from commands. Settings guidance uses leading alignment and changes after saving a network. | `layout.md › Visual hierarchy` — “Align elements to make them easier to scan”. See `Panel.swift` and `Settings.swift`. |
+
+## Verification and limits
+
+Contrast values compare foreground and background pixels in the rendered IP and footer regions, converted to sRGB. They describe these sample renders. Live system material varies with the desktop. On the test Mac the connected menu measured 328 × 282 pt. The landscape starts at (8, 8) and measures 312 × 144 pt. Settings fits its contents without a scroll view. In the connected state the content measured 460 × 522 pt, grew to 460 × 542 pt with a login warning, then returned to the initial size. Run the debug executable with `--check-settings` to verify this behavior.
+
+Before and after captures of the native popover with sample data confirmed that version 1.0.1 exposed only 302 × 256 pt of the 328 × 282 pt host. Version 1.0.2 exposes the entire host. Run `.build/debug/HomeTunnel --check-panel` after building the debug app to check that the native safe area contains the host bounds.
+
+The menu and Settings opened with live Tailscale data. Light and dark previews use sample addresses. The test did not exercise VoiceOver, every desktop background, or earlier macOS releases. The pre-macOS 26 fallback uses a fixed rounded rectangle. Run `Scripts/preview.sh` to refresh the previews in `.build`.

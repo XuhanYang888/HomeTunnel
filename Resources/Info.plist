@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>HomeTunnel</string>
+    <key>CFBundleDisplayName</key><string>HomeTunnel</string>
+    <key>CFBundleExecutable</key><string>HomeTunnel</string>
+    <key>CFBundleIdentifier</key><string>app.hometunnel.mac</string>
+    <key>CFBundleIconFile</key><string>HomeTunnel</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0.5</string>
+    <key>CFBundleVersion</key><string>6</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocationUsageDescription</key><string>HomeTunnel reads the Wi-Fi name to recognize your home network and switch routing automatically.</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>HomeTunnel reads the Wi-Fi name to recognize your home network and switch routing automatically.</string>
+</dict>
+</plist>

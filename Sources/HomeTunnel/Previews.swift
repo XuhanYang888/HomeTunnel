@@ -1,0 +1,47 @@
+#if DEBUG
+import SwiftUI
+import AppKit
+
+// Native switches take their active tint from the host window, even offscreen.
+private final class PreviewWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+}
+
+@MainActor
+func renderPreviews() {
+    func snapshot<V: View>(_ view: V, _ file: String, dark: Bool) {
+        let host = NSHostingView(rootView: view.environment(\.appearsActive, true))
+        host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let bounds = NSRect(origin: .zero, size: host.fittingSize)
+        let window = PreviewWindow(contentRect: bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.appearance = host.appearance
+        window.contentView = host
+        window.makeKey()
+        host.frame = bounds
+        host.layoutSubtreeIfNeeded()
+        let bitmap = host.bitmapImageRepForCachingDisplay(in: bounds)!
+        host.cacheDisplay(in: bounds, to: bitmap)
+        let path = URL(fileURLWithPath: ".build/\(file).png")
+        try! bitmap.representation(using: .png, properties: [:])!.write(to: path)
+    }
+    for active in [false, true] {
+        let model = TunnelModel()
+        model.preview(active: active)
+        for dark in [false, true] {
+            let frame = RoundedRectangle(cornerRadius: PanelLayout.previewRadius, style: .continuous)
+            let panel = Panel(model: model, settings: {})
+                .background(Color(nsColor: .windowBackgroundColor), in: frame)
+                .containerShape(frame)
+            snapshot(panel, "panel-\(active)-\(dark)", dark: dark)
+        }
+        if !active {
+            let settings = SettingsView(model: model, preferences: model.preferences)
+                .background(Color(nsColor: .windowBackgroundColor))
+            snapshot(settings, "settings", dark: false)
+            snapshot(settings, "settings-dark", dark: true)
+        }
+    }
+}
+#endif
