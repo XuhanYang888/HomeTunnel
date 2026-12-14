@@ -9,13 +9,13 @@ Route your Mac's internet traffic through a home Mac with one menu bar switch. H
 
 ## Install
 
-HomeTunnel 1.1.0 adds [NetBird and optional backup](#netbird-and-optional-backup), automatic DNS switching and [Keep Awake](#keep-awake).
+HomeTunnel 1.2.0 adds [Auto-Connect on selected Wi-Fi networks](#auto-connect-on-selected-wi-fi-networks). If you used “Connect automatically when away,” choose networks and enable the new rule after upgrading.
 
 1. Install [Tailscale](https://tailscale.com/download/mac) on both Macs and sign in to the same tailnet. Keep the home Mac awake, advertise it as an [exit node](https://tailscale.com/docs/features/exit-nodes?tab=macos), and approve it in the Tailscale admin console.
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.1.0-macOS-arm64.zip.sha256` in that folder.
+The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.2.0-macOS-arm64.zip.sha256` in that folder.
 
 ## Using the app
 
@@ -37,11 +37,19 @@ Assign an enabled all-domain nameserver to the laptop in NetBird. With home rout
 
 HomeTunnel automatically checks DNS for both manual and backup NetBird connections. If Tailscale DNS takes priority, HomeTunnel temporarily disables **Use Tailscale DNS settings** on the laptop and checks that macOS has switched to NetBird. Disconnecting restores the original preference. Leave HomeTunnel running to keep it managing DNS.
 
-## Optional features
+## Auto-Connect on selected Wi-Fi networks
 
-- Enable launch at login or the global Control–Option–H shortcut in Settings.
-- On your home Wi-Fi, click **Use Current Wi-Fi** and grant macOS Location Services access to read the network name. Enable **Connect automatically when away**. Only the Wi-Fi name is saved on the Mac for matching.
-- Automatic switching compares Wi-Fi names, so a different network with the same name is treated as home. It waits for two matching readings. An unreadable network name or Ethernet alone leaves routing unchanged. Traffic may use the direct connection while a switch is pending. A manual override lasts until the Wi-Fi name changes or the app restarts.
+1. Open **Settings → Auto-Connect → Choose Networks…**. Use **Add Current Network** or type a Wi-Fi name and click **Add**. Repeat for each network, then click **Save**.
+2. Turn on **Connect on selected Wi-Fi networks**. Allow HomeTunnel to use Location Services so macOS can provide the current Wi-Fi name. If access was denied, open **System Settings → Privacy & Security → Location Services**.
+3. Use **Edit Networks…** to change the list. The minus button removes a name. **Cancel** discards edits. Turning off Auto-Connect keeps the list and leaves any current connection under manual control.
+
+The list starts empty and Auto-Connect starts off, including on upgrade. The old home network is never added automatically. Names stay on this Mac. Matching includes capitalization and spaces. Different networks with the same name trigger the same rule.
+
+HomeTunnel waits for two matching readings, including after wake. Joining a listed network connects through home. Moving between listed networks keeps an existing connection. Joining an unlisted network or removing the current name ends only a connection that Auto-Connect started during this session, including an automatic NetBird backup. Removing the last name also turns off Auto-Connect.
+
+- A manual disconnect lasts until you join another Wi-Fi network or restart HomeTunnel. Manual connections and exits already active at launch stay under your control.
+- Ethernet or an unreadable name leaves routing unchanged. Traffic may use the direct connection while a switch is pending. With NetBird as the primary provider, verify the exit by connecting manually once before using Auto-Connect.
+- Keep HomeTunnel running for automatic switching. Enable **Launch at login** in Settings to start it when you log in. The optional Control–Option–H shortcut toggles routing manually.
 
 ## Build and verify
 
@@ -54,7 +62,7 @@ swift test
 Scripts/preview.sh
 ```
 
-Run the packaged app to use Launch at Login and Location Services. The build is locally signed for personal use. Rebuilds can require renewed macOS permissions. The preview command writes sample layouts to .build using fictional addresses. Run `.build/debug/HomeTunnel --check-panel` with Tailscale active for an interactive smoke check. Leave the popover in focus until Settings opens.
+Run the packaged app to use Launch at Login and Location Services. The build is locally signed for personal use. Rebuilds can require renewed macOS permissions. The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` with Tailscale active for an interactive smoke check. Leave the popover in focus until Settings opens.
 
 For an optional live routing test, begin with no exit node selected and a single approved home device. This briefly changes the system route, performs IP lookups, checks peer counters and restores direct routing. Verify the exit node in Tailscale if the test is interrupted.
 

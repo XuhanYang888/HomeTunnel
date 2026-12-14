@@ -116,22 +116,3 @@ public enum TunnelError: LocalizedError {
         }
     }
 }
-
-/// Debounce Wi-Fi changes. After a manual override, wait for a different network.
-public struct WiFiPolicy {
-    private var candidate: String?
-    private var applied: String?
-    public init() {}
-
-    public mutating func observe(ssid: String?, home: String, routable: Bool) -> Bool? {
-        guard let ssid, !ssid.isEmpty, !home.isEmpty else { candidate = nil; return nil }
-        guard candidate == ssid else { candidate = ssid; return nil }
-        guard applied != ssid, routable else { return nil }
-        applied = ssid
-        return ssid != home
-    }
-
-    public mutating func manualChange(on ssid: String?) {
-        if let ssid { applied = ssid }
-    }
-}

@@ -5,7 +5,14 @@ import CoreWLAN
 import ServiceManagement
 
 @MainActor
-final class WiFi: NSObject, CLLocationManagerDelegate {
+protocol WiFiReading {
+    var current: String? { get }
+    var accessGranted: Bool { get }
+    func capture(_ completion: @escaping (String?) -> Void)
+}
+
+@MainActor
+final class WiFi: NSObject, CLLocationManagerDelegate, WiFiReading {
     private lazy var manager: CLLocationManager = {
         let manager = CLLocationManager()
         manager.delegate = self
@@ -14,8 +21,13 @@ final class WiFi: NSObject, CLLocationManagerDelegate {
     private var pending: ((String?) -> Void)?
 
     var current: String? {
-        guard manager.authorizationStatus == .authorizedAlways else { return nil }
-        return CWWiFiClient.shared().interface()?.ssid()
+        guard accessGranted,
+              let bytes = CWWiFiClient.shared().interface()?.ssidData() else { return nil }
+        return String(data: bytes, encoding: .utf8)
+    }
+
+    var accessGranted: Bool {
+        manager.authorizationStatus == .authorizedAlways
     }
 
     func capture(_ completion: @escaping (String?) -> Void) {

@@ -1,7 +1,11 @@
 import SwiftUI
 import TunnelCore
 
+// Disambiguate SwiftUI's property wrapper from the State macro in newer SDKs.
+private typealias SettingsState<Value> = State<Value>
+
 struct SettingsView: View {
+    @SettingsState private var editingNetworks = false
     @ObservedObject var model: TunnelModel
     @ObservedObject var preferences: Preferences
 
@@ -36,32 +40,7 @@ struct SettingsView: View {
                     note("HomeTunnel checks your IP via ipify.org while the menu is open.")
                 }
             }
-            settingsGroup("Automatic Switching") {
-                HStack {
-                    Text("Home Wi-Fi").fixedSize()
-                    Spacer()
-                    if let ssid = model.homeWiFi {
-                        Text(ssid).lineLimit(1).truncationMode(.middle)
-                        Button("Forget") { model.forgetWiFi() }
-                    } else {
-                        Button("Use Current Wi-Fi") { model.saveWiFi() }
-                    }
-                }
-                Divider()
-                Toggle(isOn: Binding(get: { model.automatic }, set: model.automate)) {
-                    Text("Connect automatically when away").frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .disabled(model.homeWiFi == nil)
-            } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let message = model.wifiWarning { warning(message) }
-                    if model.homeWiFi == nil {
-                        note("Choose your network at home. macOS requires Location Services to read the Wi-Fi name. The name stays on this Mac.")
-                    } else {
-                        note("Connect on other Wi-Fi networks and disconnect at home. Manual changes last until you switch networks or restart HomeTunnel.")
-                    }
-                }
-            }
+            autoConnect
         }
         .toggleStyle(.switch)
         .padding(20)
@@ -69,6 +48,42 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             preferences.login = Preferences.launchEnabled
+        }
+    }
+
+    private var autoConnect: some View {
+        let names = model.wifiSettings.networks.names
+        return settingsGroup("Auto-Connect") {
+            Toggle(isOn: Binding(get: { model.automatic }, set: model.automate)) {
+                Text("Connect on selected Wi-Fi networks").frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .disabled(names.isEmpty || model.busy)
+            Divider()
+            HStack {
+                Image(systemName: "wifi").foregroundStyle(detail).accessibilityHidden(true)
+                Text(names.isEmpty ? "No networks selected" : names.count == 1 ? names[0] : "\(names.count) networks selected")
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(names.count == 1 ? names[0] : "Choose which Wi-Fi networks connect through home")
+                Spacer()
+                Button(names.isEmpty ? "Choose Networks…" : "Edit Networks…") {
+                    editingNetworks = true
+                }
+                .fixedSize()
+                .disabled(model.busy)
+                .sheet(isPresented: $editingNetworks) {
+                    WiFiNetworksSheet(model: model)
+                }
+            }
+        } footer: {
+            if let message = model.wifiWarning {
+                warning(message)
+            } else if model.wifiSettings.previouslyUsedAwayRule {
+                note("The “when away” rule is off. Choose the Wi-Fi networks where you want HomeTunnel to connect.")
+            } else if model.automatic {
+                note("Automatic connections end when you join an unlisted Wi-Fi network. Manual connections stay on.")
+            } else {
+                note("Choose networks, then turn on Auto-Connect. macOS requires Location Services to read Wi-Fi names.")
+            }
         }
     }
 
@@ -190,4 +205,130 @@ struct SettingsView: View {
             note(message)
         }
     }
+}
+
+struct WiFiNetworksSheet: View {
+    @ObservedObject var model: TunnelModel
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var contrast
+    @SettingsState private var draft: WiFiNetworks
+    @SettingsState private var name = ""
+    @SettingsState private var captureError: String?
+    @SettingsState private var reading = false
+
+    init(model: TunnelModel) {
+        self.model = model
+        _draft = SettingsState(initialValue: model.wifiSettings.networks)
+    }
+
+    private var detail: Color { .primary.opacity(contrast == .increased ? 1 : 0.78) }
+    private var nameError: String? {
+        if name.isEmpty { return nil }
+        if name.utf8.count > 32 { return "Wi-Fi names can contain up to 32 bytes. Try a shorter name." }
+        if !WiFiNetworks.valid(name) { return "Enter a valid Wi-Fi name." }
+        return draft.contains(name) ? "This network is already in the list." : nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Wi-Fi Networks").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("Add Current Network", action: addCurrent)
+                    .disabled(reading)
+                    .help("Use Location Services to read the current Wi-Fi name")
+            }
+            Text("Add the Wi-Fi you’re using or enter its exact name. Network names stay on this Mac.")
+                .foregroundStyle(detail).fixedSize(horizontal: false, vertical: true)
+            networkList
+            HStack {
+                TextField("Network name", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .onChange(of: name) { captureError = nil }
+                Button("Add") {
+                    if draft.add(name) { name = "" }
+                }
+                .keyboardShortcut(name.isEmpty ? nil : .defaultAction)
+                .disabled(name.isEmpty || nameError != nil)
+            }
+            if let error = captureError ?? nameError {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.callout).fixedSize(horizontal: false, vertical: true)
+            } else if model.automatic && draft.names.isEmpty {
+                Text("Removing all networks turns off Auto-Connect.")
+                    .font(.callout).foregroundStyle(detail)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    model.chooseNetworks(draft)
+                    dismiss()
+                }
+                .keyboardShortcut(name.isEmpty ? .defaultAction : nil)
+                .disabled(reading || model.busy || !name.isEmpty || draft == model.wifiSettings.networks)
+            }
+        }
+        .padding(20)
+        .frame(width: 424)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var networkList: some View {
+        ScrollViewReader { scroll in
+            List {
+                ForEach(draft.names, id: \.networkID) { network in
+                    HStack {
+                        Image(systemName: "wifi").foregroundStyle(detail).accessibilityHidden(true)
+                        Text(network).lineLimit(1).truncationMode(.middle).help(network)
+                        Spacer()
+                        Button {
+                            draft.remove(network)
+                            captureError = nil
+                        } label: {
+                            Image(systemName: "minus.circle").frame(width: 28, height: 28).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Remove \(network)")
+                        .help("Remove \(network)")
+                    }
+                }
+            }
+            .listStyle(.inset)
+            .scrollContentBackground(.hidden)
+            .overlay {
+                if draft.names.isEmpty {
+                    Text("No networks selected").foregroundStyle(detail)
+                }
+            }
+            .onChange(of: draft) { old, new in
+                if new.names.count > old.names.count, let added = new.names.last {
+                    scroll.scrollTo(added.networkID)
+                }
+            }
+        }
+        .frame(height: 164)
+        .background(.background, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+        .accessibilityLabel("Selected Wi-Fi networks")
+    }
+
+    private func addCurrent() {
+        reading = true
+        captureError = nil
+        model.readCurrentNetwork { current in
+            reading = false
+            guard let current, WiFiNetworks.valid(current) else {
+                captureError = "Connect to Wi-Fi and allow HomeTunnel in System Settings → Privacy & Security → Location Services."
+                return
+            }
+            if !draft.add(current) { captureError = "The current network is already in the list." }
+            if name.utf8.elementsEqual(current.utf8) { name = "" }
+        }
+    }
+}
+
+private extension String {
+    var networkID: Data { Data(utf8) }
 }

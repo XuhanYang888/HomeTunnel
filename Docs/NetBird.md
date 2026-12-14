@@ -1,6 +1,6 @@
 # NetBird setup and backup
 
-HomeTunnel 1.1.0 uses Tailscale by default. NetBird is optional and works as a manually selected provider or as a backup for Tailscale. Keep the home Mac awake and connected. The Keep Awake switch in HomeTunnel affects only the Mac running HomeTunnel.
+HomeTunnel uses Tailscale by default. NetBird is optional and works as a manually selected provider or as a backup for Tailscale. Keep the home Mac awake and connected. The Keep Awake switch in HomeTunnel affects only the Mac running HomeTunnel.
 
 ## Set up the two Macs
 

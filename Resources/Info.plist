@@ -8,12 +8,12 @@
     <key>CFBundleIdentifier</key><string>app.hometunnel.mac</string>
     <key>CFBundleIconFile</key><string>HomeTunnel</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1.0</string>
-    <key>CFBundleVersion</key><string>11</string>
+    <key>CFBundleShortVersionString</key><string>1.2.0</string>
+    <key>CFBundleVersion</key><string>12</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
-    <key>NSLocationUsageDescription</key><string>HomeTunnel reads the Wi-Fi name to recognize your home network and switch routing automatically.</string>
-    <key>NSLocationWhenInUseUsageDescription</key><string>HomeTunnel reads the Wi-Fi name to recognize your home network and switch routing automatically.</string>
+    <key>NSLocationUsageDescription</key><string>HomeTunnel reads the current Wi-Fi name to connect automatically on networks you choose. Network names stay on this Mac.</string>
+    <key>NSLocationWhenInUseUsageDescription</key><string>HomeTunnel reads the current Wi-Fi name to connect automatically on networks you choose. Network names stay on this Mac.</string>
 </dict>
 </plist>

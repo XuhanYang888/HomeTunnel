@@ -8,24 +8,36 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var provider: Provider
     @Published private(set) var usingBackup: Bool
     @Published private(set) var homeID: String?
-    @Published private(set) var peerID = UserDefaults.standard.string(forKey: "netBirdPeer")
-    @Published private(set) var backupEnabled = UserDefaults.standard.bool(forKey: "backup")
+    @Published private(set) var peerID: String?
+    @Published private(set) var backupEnabled: Bool
     @Published private(set) var routeVerified = false
     @Published private(set) var awake = false
     @Published private(set) var powerError: String?
     private let power = KeepAwake()
-    private var router: Routing { Routing(peerID: peerID) }
-    private var ownsRoute = false
+    private let defaults: UserDefaults
+    private let wifi: any WiFiReading
+    private let makeRouter: (String?) -> Routing
+    private var router: Routing { makeRouter(peerID) }
+    private enum Origin { case manual, automatic }
+    private var routeOrigin: Origin?
     private var fallbackAttempted = false
     private var transition: Task<Void, Never>?
     private var sleeping = false
     private var stopping = false
     @Published private(set) var dnsError: String?
     private var physicalInterfaces: Set<String> = []
-    private var lastNetworkName: String?
+    private var onWiFi = false
+    private var lastNetworkName: Data?
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, wifi: (any WiFiReading)? = nil,
+         makeRouter: @escaping (String?) -> Routing = { Routing(peerID: $0) }) {
+        self.defaults = defaults
+        self.wifi = wifi ?? WiFi()
+        self.makeRouter = makeRouter
+        peerID = defaults.string(forKey: "netBirdPeer")
+        backupEnabled = defaults.bool(forKey: "backup")
+        wifiSettings = WiFiSettings(defaults: defaults)
+        showIP = defaults.object(forKey: "showIP") as? Bool ?? true
         // The process might have exited between switching DNS and recording
         // the successful handoff. Inspect that exit before resuming automation.
         let managed = Routing.managedNetBirdExit
@@ -43,19 +55,18 @@ final class TunnelModel: ObservableObject {
     }
 
     var backupReady: Bool {
-        let defaults = UserDefaults.standard
         guard let peerID, let exit = defaults.string(forKey: "netBirdExit") else { return false }
         return defaults.stringArray(forKey: "testedExit") == [exit, peerID]
     }
     private var backupID: String? {
         guard provider == .tailscale, backupEnabled, backupReady else { return nil }
-        return UserDefaults.standard.string(forKey: "netBirdExit")
+        return defaults.string(forKey: "netBirdExit")
     }
 
     func changeBackup(_ enabled: Bool) {
         guard !busy, !enabled || backupReady else { return }
         backupEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "backup")
+        defaults.set(enabled, forKey: "backup")
     }
 
     func keepAwake(_ enabled: Bool) {
@@ -78,18 +89,18 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var latency: String?
     @Published private(set) var address = AddressReading()
     var ip: String? { address.value }
-    @Published private(set) var homeWiFi = UserDefaults.standard.string(forKey: "homeWiFi")
-    @Published private(set) var automatic = UserDefaults.standard.bool(forKey: "automation")
+    @Published private(set) var wifiSettings: WiFiSettings
+    var automatic: Bool { wifiSettings.enabled }
+    private var monitoringWiFi: Bool { automatic || routeOrigin == .automatic }
     @Published private(set) var wifiWarning: String?
-    @Published var showIP = UserDefaults.standard.object(forKey: "showIP") as? Bool ?? true {
+    @Published var showIP: Bool {
         didSet {
-            UserDefaults.standard.set(showIP, forKey: "showIP")
+            defaults.set(showIP, forKey: "showIP")
             if showIP { checkIP() } else { clearIP() }
         }
     }
 
     let preferences = Preferences()
-    private let wifi = WiFi()
     private let monitor = NWPathMonitor()
     private var policy = WiFiPolicy()
     private var open = false
@@ -151,32 +162,43 @@ final class TunnelModel: ObservableObject {
     }
 
     func start() {
-        if UserDefaults.standard.bool(forKey: "shortcut") { preferences.changeShortcut(true) }
+        if defaults.bool(forKey: "shortcut") { preferences.changeShortcut(true) }
         monitor.pathUpdateHandler = { [weak self] path in
             // macOS may list en0 twice on a direct route and once on a VPN.
             let physical = Set(path.availableInterfaces.filter { $0.type == .wifi || $0.type == .wiredEthernet }
                 .map(\.name))
+            let wireless = path.status == .satisfied && path.usesInterfaceType(.wifi)
+                && !path.usesInterfaceType(.wiredEthernet)
             Task { @MainActor in
-                guard let self else { return }
-                let name = self.automatic ? self.wifi.current : nil
-                if self.receivedInitialPath {
-                    // Changing the exit itself also changes the default path.
-                    if physical != self.physicalInterfaces || path.status == .unsatisfied || name != self.lastNetworkName {
-                        self.transition?.cancel()
-                    }
-                    self.networkChanged()
-                }
-                self.physicalInterfaces = physical
-                self.lastNetworkName = name
-                self.receivedInitialPath = true
+                self?.updatePath(interfaces: physical, wireless: wireless, disconnected: path.status == .unsatisfied)
             }
         }
         monitor.start(queue: DispatchQueue(label: "HomeTunnel.network"))
         schedule()
     }
 
+    func updatePath(interfaces: Set<String>, wireless: Bool, disconnected: Bool) {
+        guard !stopping else { return }
+        let name = monitoringWiFi && wireless ? wifi.current.map { Data($0.utf8) } : nil
+        let initial = !receivedInitialPath
+        // Changing the exit itself also changes the default path. Cancel only
+        // if the underlying connection changed or was lost.
+        if !initial && (interfaces != physicalInterfaces || disconnected ||
+                         wireless != onWiFi || (monitoringWiFi && name != lastNetworkName)) {
+            policy.invalidateSample()
+            transition?.cancel()
+        }
+        physicalInterfaces = interfaces
+        onWiFi = wireless
+        lastNetworkName = name
+        receivedInitialPath = true
+        if !initial { networkChanged() }
+        else if monitoringWiFi { schedule() }
+    }
+
     func willSleep() {
         sleeping = true
+        policy.invalidateSample()
         periodic?.cancel()
         transition?.cancel()
     }
@@ -237,14 +259,15 @@ final class TunnelModel: ObservableObject {
             while !Task.isCancelled {
                 await refresh()
                 let monitorDNS = (provider == .netBird && active) || dnsError != nil
-                let delay = open || settingsOpen ? 5 : (automatic || monitorDNS || (ownsRoute && backupEnabled) ? 10 : 45)
+                let monitorRoute = monitoringWiFi || monitorDNS || (routeOrigin != nil && backupEnabled)
+                let delay = policy.needsConfirmation ? 1 : (open || settingsOpen ? 5 : (monitorRoute ? 10 : 45))
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
     }
 
-    private func refresh() async {
-        guard !busy, !sleeping else { return }
+    func refresh() async {
+        guard !busy, !sleeping, !stopping else { return }
         let version = revision
         let service = router
         do {
@@ -262,11 +285,12 @@ final class TunnelModel: ObservableObject {
                 return
             }
             apply(latest, verified: verified)
-            if automatic { updateAutomation() }
-            if !busy, ownsRoute, active, node?.online == false, node?.available == true,
+            let selectedWiFi = updateAutomation()
+            if !busy, let origin = routeOrigin, active, node?.online == false, node?.available == true,
+               origin == .manual || selectedWiFi,
                backupID != nil, !fallbackAttempted {
                 fallbackAttempted = true
-                change(to: true, replacingOwned: true)
+                change(to: true, origin: origin, replacingOwned: true)
             }
         } catch {
             guard version == revision, !Task.isCancelled else { return }
@@ -279,7 +303,7 @@ final class TunnelModel: ObservableObject {
             if status != nil { clearIP(); clearPing() }
             status = nil
             failure = problem
-            ownsRoute = false
+            policy.invalidateSample()
         }
         if open && !busy { measure() }
     }
@@ -287,18 +311,16 @@ final class TunnelModel: ObservableObject {
     private func apply(_ latest: Status, verified: Bool) {
         if provider == .netBird, peerID == nil, latest.peers.count == 1 {
             peerID = latest.peers[0].id
-            UserDefaults.standard.set(peerID, forKey: "netBirdPeer")
+            defaults.set(peerID, forKey: "netBirdPeer")
         }
         if homeID == nil, let single = latest.home(savedID: nil) {
             homeID = single.id
-            UserDefaults.standard.set(single.id, forKey: Self.nodeKey(provider))
+            defaults.set(single.id, forKey: Self.nodeKey(provider))
         }
         let routeChanged = status?.activeID != latest.activeID
         let wasInterrupted = interrupted
-        if routeChanged {
-            if latest.activeID != nil { commandError = nil }
-            ownsRoute = false
-        }
+        if routeChanged && latest.activeID != nil { commandError = nil }
+        if latest.activeID != homeID || latest.activeID == nil { routeOrigin = nil }
         if failure != nil { failure = nil }
         if status != latest { status = latest }
         if routeVerified != verified { routeVerified = verified }
@@ -310,12 +332,12 @@ final class TunnelModel: ObservableObject {
         revision += 1
         provider = next
         usingBackup = backup
-        UserDefaults.standard.set(backup, forKey: "usingBackup")
-        homeID = UserDefaults.standard.string(forKey: Self.nodeKey(next))
+        defaults.set(backup, forKey: "usingBackup")
+        homeID = defaults.string(forKey: Self.nodeKey(next))
         status = nil
         failure = nil
         commandError = nil
-        ownsRoute = false
+        routeOrigin = nil
         routeVerified = false
         clearIP()
         clearPing()
@@ -324,16 +346,16 @@ final class TunnelModel: ObservableObject {
     func chooseProvider(_ next: Provider) {
         guard !busy, !active, next != provider else { return }
         display(next)
-        UserDefaults.standard.set(next.rawValue, forKey: "provider")
+        defaults.set(next.rawValue, forKey: "provider")
         policy = WiFiPolicy()
-        if automatic { policy.manualChange(on: wifi.current) }
+        if automatic && onWiFi { policy.manualChange(on: currentSSID) }
         schedule()
     }
 
     func choosePeer(_ id: String) {
         guard !busy, !active, status?.peers.contains(where: { $0.id == id }) == true else { return }
         peerID = id
-        UserDefaults.standard.set(id, forKey: "netBirdPeer")
+        defaults.set(id, forKey: "netBirdPeer")
         changeBackup(false)
         display(.netBird)
         schedule()
@@ -342,7 +364,7 @@ final class TunnelModel: ObservableObject {
     func select(_ id: String) {
         guard !active, !busy, status?.nodes.contains(where: { $0.id == id }) == true else { return }
         homeID = id
-        UserDefaults.standard.set(id, forKey: Self.nodeKey(provider))
+        defaults.set(id, forKey: Self.nodeKey(provider))
         changeBackup(false)
         commandError = nil
         clearPing()
@@ -351,7 +373,7 @@ final class TunnelModel: ObservableObject {
 
     func toggle() {
         guard canToggle || switching == true else { schedule(); return }
-        if automatic { policy.manualChange(on: wifi.current) }
+        if automatic && onWiFi { policy.manualChange(on: currentSSID) }
         if switching == true {
             switching = false
             transition?.cancel()
@@ -360,7 +382,7 @@ final class TunnelModel: ObservableObject {
         change(to: !active)
     }
 
-    private func change(to enabled: Bool, replacingOwned: Bool = false) {
+    private func change(to enabled: Bool, origin: Origin = .manual, replacingOwned: Bool = false) {
         guard !busy, !stopping, let id = homeID else { return }
         revision += 1
         switching = enabled
@@ -372,6 +394,11 @@ final class TunnelModel: ObservableObject {
         let backup = backupID
         transition = Task {
             defer {
+                if Task.isCancelled && origin == .automatic && switching == enabled {
+                    // A path change interrupted this rule. Recheck the new
+                    // network before retrying. A manual Off takes precedence.
+                    policy = WiFiPolicy()
+                }
                 switching = nil
                 transition = nil
                 schedule()
@@ -381,16 +408,16 @@ final class TunnelModel: ObservableObject {
                     let result = try await service.connect(requested, id: id, backupID: backup, replacingOwned: replacingOwned)
                     if result.provider != provider { display(result.provider, backup: true) }
                     apply(result.status, verified: await service.verified(result.status))
-                    ownsRoute = active
+                    routeOrigin = active ? origin : nil
                     if !replacingOwned { fallbackAttempted = false }
                     if provider == .netBird, !usingBackup, active, routeVerified, let peerID {
-                        UserDefaults.standard.set([id, peerID], forKey: "testedExit")
+                        defaults.set([id, peerID], forKey: "testedExit")
                     }
                 } else {
                     let result = try await service.disconnect(provider, id: id)
                     if usingBackup { display(.tailscale) }
                     else { apply(result, verified: false) }
-                    ownsRoute = false
+                    routeOrigin = nil
                 }
             } catch TunnelError.dnsRestore {
                 // Refresh retries this independently of the route and clears
@@ -399,7 +426,7 @@ final class TunnelModel: ObservableObject {
             } catch {
                 if !(error is CancellationError) { commandError = error.localizedDescription }
             }
-            if enabled && switching == false && ownsRoute {
+            if enabled && switching == false && routeOrigin != nil {
                 // A second click means Off even if cancellation raced a completed command.
                 let current = provider
                 let currentID = homeID
@@ -409,7 +436,7 @@ final class TunnelModel: ObservableObject {
                     }
                 }
                 do { try await stop.value } catch { commandError = error.localizedDescription }
-                ownsRoute = false
+                routeOrigin = nil
             }
         }
     }
@@ -462,49 +489,72 @@ final class TunnelModel: ObservableObject {
         }
     }
 
-    func saveWiFi() {
-        wifi.capture { [weak self] ssid in
-            guard let self else { return }
-            guard let ssid, !ssid.isEmpty else {
-                wifiWarning = "Connect to Wi-Fi and allow HomeTunnel in System Settings → Privacy & Security → Location Services."
-                return
-            }
-            homeWiFi = ssid
-            UserDefaults.standard.set(ssid, forKey: "homeWiFi")
-            wifiWarning = nil
-            policy = WiFiPolicy()
+    private var currentSSID: String? { onWiFi ? wifi.current : nil }
+
+    func readCurrentNetwork(_ completion: @escaping (String?) -> Void) {
+        wifi.capture(completion)
+    }
+
+    func chooseNetworks(_ networks: WiFiNetworks) {
+        guard !busy, networks != wifiSettings.networks else { return }
+        policy.changeSelection(from: wifiSettings.networks, to: networks)
+        wifiSettings = WiFiSettings(networks: networks, enabled: automatic)
+        wifiSettings.save(to: defaults)
+        wifiWarning = nil
+        // Removing the last name turns off the switch. Keep monitoring an
+        // automatic connection until a readable Wi-Fi name confirms its release.
+        schedule()
+    }
+
+    func automate(_ enabled: Bool) {
+        guard !busy, !wifiSettings.networks.names.isEmpty else { return }
+        wifiSettings = WiFiSettings(networks: wifiSettings.networks, enabled: enabled)
+        wifiSettings.save(to: defaults)
+        policy = WiFiPolicy()
+        wifiWarning = nil
+        if enabled {
+            // Names can be entered by hand without ever requesting access.
+            wifi.capture { [weak self] _ in self?.schedule() }
+        } else {
+            // Pausing the rule leaves the current connection under manual control.
+            if routeOrigin == .automatic { routeOrigin = .manual }
+            lastNetworkName = nil
             schedule()
         }
     }
 
-    func forgetWiFi() {
-        automate(false)
-        homeWiFi = nil
-        UserDefaults.standard.removeObject(forKey: "homeWiFi")
-    }
+    // Only allow automatic failover on a confirmed, still-selected network.
+    private func updateAutomation() -> Bool {
+        guard monitoringWiFi else { return false }
+        let current = currentSSID
+        lastNetworkName = current.map { Data($0.utf8) }
+        let warning: String?
+        if !wifi.accessGranted {
+            warning = "Allow HomeTunnel in System Settings → Privacy & Security → Location Services to read Wi-Fi names."
+        } else if current.map(WiFiNetworks.valid) != true {
+            warning = "Waiting for a Wi-Fi connection with a readable network name."
+        } else {
+            warning = nil
+        }
+        if wifiWarning != warning { wifiWarning = warning }
 
-    func automate(_ enabled: Bool) {
-        automatic = enabled && homeWiFi != nil
-        UserDefaults.standard.set(automatic, forKey: "automation")
-        wifiWarning = nil
-        policy = WiFiPolicy()
-        schedule()
-    }
-
-    private func updateAutomation() {
-        guard let homeWiFi else { return }
-        let current = wifi.current
-        wifiWarning = current == nil ? "Waiting for a readable Wi-Fi name. Check Location Services if this persists." : nil
-        guard let desired = policy.observe(ssid: current, home: homeWiFi, routable: canToggle),
-              active != desired else { return }
-        if desired && provider == .netBird && !backupReady { return }
-        if !desired && usingBackup && !ownsRoute { return }
-        change(to: desired)
+        let route: WiFiPolicy.Route = active && routeOrigin == .automatic ? .automatic :
+            (status?.activeID == nil ? .idle : .other)
+        let ready = canToggle && (active || provider != .netBird || backupReady)
+        if let desired = policy.observe(ssid: current, networks: wifiSettings.networks,
+                                        route: route, routable: ready) {
+            change(to: desired, origin: .automatic)
+        }
+        return !policy.needsConfirmation && current.map(wifiSettings.networks.contains) == true
     }
 }
 
 #if DEBUG
 extension TunnelModel {
+    func previewNetworks(_ names: [String]) {
+        wifiSettings = WiFiSettings(networks: WiFiNetworks(names), enabled: true)
+    }
+
     func previewSetup() {
         periodic?.cancel()
         provider = .netBird
@@ -522,7 +572,7 @@ extension TunnelModel {
         backupEnabled = false
         routeVerified = active
         awake = active
-        homeWiFi = nil
+        wifiSettings = WiFiSettings(networks: WiFiNetworks(), enabled: false)
         homeID = "sample"
         let json = """
         {"BackendState":"Running","Peer":{"sample":{"ID":"sample","HostName":"Mac mini","TailscaleIPs":["100.64.0.1"],"Online":true,"ExitNodeOption":true,"ExitNode":\(active)}}}

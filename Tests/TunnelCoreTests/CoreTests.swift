@@ -78,24 +78,6 @@ private func sample(active: String? = nil, online: Bool = true, extra: Bool = fa
     #expect(Tailscale.latency(from: "timeout") == nil)
 }
 
-@Test func wifiSwitching() {
-    var policy = WiFiPolicy()
-    func check(_ name: String?, routable: Bool = true) -> Bool? {
-        policy.observe(ssid: name, home: "Home", routable: routable)
-    }
-    #expect(check(nil) == nil)
-    #expect(check("Airport") == nil)
-    #expect(check("Airport", routable: false) == nil)
-    #expect(check("Airport") == true)
-    policy.manualChange(on: "Airport")
-    #expect(check("Airport") == nil)
-    #expect(check("Home") == nil)
-    #expect(check(nil) == nil)
-    #expect(check("Home") == nil)
-    #expect(check("Home") == false)
-    #expect(check("Home") == nil)
-}
-
 @Test func routingRoundTrip() async throws {
     actor Mock {
         var active: String?

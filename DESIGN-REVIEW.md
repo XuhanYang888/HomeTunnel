@@ -20,6 +20,12 @@ The house remains the connection indicator. The native selection highlight shows
 
 One click used to reach both transient dismissal and the button action. The button now owns the toggle. Outside clicks, Escape and focus loss dismiss the popover. The icon and panel stay anchored while the entire panel fades. My timing choices are 150 ms to open, 110 ms to close and 140 ms for the icon highlight. A new click can reverse a fade. Reduce Motion skips these effects. See `motion.md › Providing feedback` — “Let people cancel motion.” See also `accessibility.md › Cognitive` and `Sources/HomeTunnel/App.swift:164–268`.
 
+## Selected Wi-Fi networks in 1.2.0
+
+Settings shows the switch, a short selection summary and one button for editing networks. The list stays inside a separate sheet so the window height is independent of the number of networks. The sheet measured 424 × 364 pt and grew to 424 × 393 pt for a duplicate warning. The title and buttons use native text styles and the remove buttons have 28 pt targets with the network name in their accessibility labels. These dimensions are design choices. See `sheets.md › Desktop (macOS)` — “Present a sheet in a reasonable default size.”
+
+The picker offers the current Wi-Fi name and checks typed names before saving. Edits stay local to the sheet until Save. See `entering-data.md › Best practices` — “Get information from the system whenever possible” and “Dynamically validate field values.” Native window checks used fictional network names, isolated preferences and simulated provider commands. Light and dark previews covered empty, populated and long lists.
+
 ## Verification and limits
 
 Run `.build/debug/HomeTunnel --check-panel` and repeat with `--reduce-motion` to exercise the reduced-motion branch without changing system preferences. The checks post AppKit events to the app, including left and right clicks, bursts spaced 35 ms apart, Escape and an outside click in Settings. They check the icon selection, window opacity, visibility and dismissal. These are synthetic inputs on one Mac.

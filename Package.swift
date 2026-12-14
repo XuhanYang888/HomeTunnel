@@ -7,6 +7,6 @@ let package = Package(
     targets: [
         .target(name: "TunnelCore"),
         .executableTarget(name: "HomeTunnel", dependencies: ["TunnelCore"]),
-        .testTarget(name: "TunnelCoreTests", dependencies: ["TunnelCore"])
+        .testTarget(name: "TunnelCoreTests", dependencies: ["TunnelCore", "HomeTunnel"])
     ]
 )
