@@ -10,7 +10,9 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var item: NSStatusItem!
     private var observer: AnyCancellable?
     private var settings: NSWindow?
-    private var dismissingMouseDown: TimeInterval?
+    private var wantsPanel = false
+    private var transition = 0
+    private var outsideClicks: [Any] = []
 
     static func main() {
         let app = NSApplication.shared
@@ -50,12 +52,15 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         item.button?.action = #selector(pressed)
         item.button?.target = self
         item.button?.setAccessibilityLabel("HomeTunnel")
-        popover.behavior = .transient
-        popover.delegate = self
-        // The status item remains interactive through rapid open/close cycles.
+        if let cell = item.button?.cell as? NSButtonCell {
+            cell.showsStateBy = cell.highlightsBy
+        }
+        // A transient popover can dismiss before the status button receives
+        // the very same click. Only the button toggles the panel.
+        popover.behavior = .applicationDefined
         popover.animates = false
+        popover.delegate = self
         let panel = Panel(model: model, settings: { [weak self] in self?.showSettings() })
-            .onExitCommand { [weak self] in self?.popover.close() }
         let controller = NSHostingController(rootView: panel)
         controller.sizingOptions = [.preferredContentSize]
         // Keep the host inside AppKit's visible content rectangle. Full-size
@@ -67,7 +72,15 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                                                          name: NSWorkspace.didWakeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sleeping),
                                                          name: NSWorkspace.willSleepNotification, object: nil)
+        // An updater can hand off an active assertion for this launch only.
+        if CommandLine.arguments.contains("--resume-keep-awake") { model.keepAwake(true) }
         updateIcon()
+        #if DEBUG
+        if CommandLine.arguments.contains("--check-switch-layout") {
+            checkSwitchLayout()
+            return
+        }
+        #endif
         model.start()
         #if DEBUG
         if CommandLine.arguments.contains("--check-panel") { checkPanel() }
@@ -95,8 +108,10 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model.keepAwake(false)
         // Release AppKit's popover window before the app closes its own windows.
-        popover?.close()
+        stopWatchingClicks()
+        transition += 1
         popover?.delegate = nil
+        popover?.close()
         popover = nil
         // A second copy exits before installing a status item. It must never
         // undo the DNS override held by the running copy.
@@ -114,68 +129,169 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private var lastIconState = ""
+    private var lastSymbol = ""
 
     private func updateIcon() {
+        // The progress glyph changes the status button's width and moves
+        // its attached popover. The open panel already shows a spinner.
+        let showProgress = model.busy && !wantsPanel && popover?.isShown != true
+        let symbol = showProgress ? "arrow.triangle.2.circlepath" :
+            (model.issue != nil ? "exclamationmark.triangle" : (model.active ? "house.fill" : "house"))
+        if symbol != lastSymbol {
+            lastSymbol = symbol
+            let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "HomeTunnel")
+            icon?.isTemplate = true
+            item.button?.image = icon
+        }
         let state = model.title + (model.issue == nil ? "" : "!") + (model.awake ? " · Keep Awake" : "")
         guard lastIconState != state else { return }
         lastIconState = state
-        let symbol = model.busy ? "arrow.triangle.2.circlepath" :
-            (model.issue != nil ? "exclamationmark.triangle" : (model.active ? "house.fill" : "house"))
-        let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "HomeTunnel")
-        icon?.isTemplate = true
-        item.button?.image = icon
         item.button?.toolTip = "HomeTunnel · \(state)\nOption-click to toggle"
         item.button?.setAccessibilityValue(model.title)
     }
 
     @objc private func closeFrontWindow() {
-        if popover.isShown { popover.close() }
+        if wantsPanel { setPanelVisible(false) }
         else if settings?.isVisible == true { settings?.performClose(nil) }
     }
 
     @objc private func pressed() {
-        let event = NSApp.currentEvent
-        if event?.modifierFlags.contains(.option) == true {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
+            item.button?.state = wantsPanel ? .on : .off
             quickSwitch()
             return
         }
-        // AppKit can dismiss a transient popover and deliver that same mouse-down
-        // to the status item. Ignore only the replay, even on rapid clicks.
-        if let event, event.type == .leftMouseDown || event.type == .rightMouseDown,
-           event.timestamp == dismissingMouseDown { return }
-        if popover.isShown { popover.close() }
-        else { showPanel() }
+        setPanelVisible(!wantsPanel)
     }
 
     private func quickSwitch() {
         if model.canToggle || model.switching == true { model.toggle() }
-        else if !popover.isShown { showPanel() }
+        else { setPanelVisible(true) }
     }
 
-    private func showPanel() {
-        guard let button = item?.button, button.window != nil, !popover.isShown else { return }
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    private var reduceMotion: Bool {
+        #if DEBUG
+        if CommandLine.arguments.contains("--reduce-motion") { return true }
+        #endif
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    private func setPanelVisible(_ visible: Bool) {
+        guard let popover, let button = item?.button, wantsPanel != visible else { return }
+        guard !visible || button.window != nil else { return }
+        wantsPanel = visible
+        button.state = visible ? .on : .off
+        if !reduceMotion, !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            // Ease the native selection highlight into its new state without
+            // moving the status item or changing the house's connection symbol.
+            let release = CABasicAnimation(keyPath: "opacity")
+            release.fromValue = 0.8
+            release.toValue = 1
+            release.duration = 0.14
+            release.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            button.layer?.add(release, forKey: "HomeTunnel.press")
+        }
+        if visible && !popover.isShown {
+            updateIcon()
+            watchOutsideClicks()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        } else {
+            fadePanel(in: visible)
+        }
+    }
+
+    // Animate the whole window so the chevron, material and content stay
+    // together. The same window can reverse direction until dismissal finishes.
+    private func fadePanel(in opening: Bool) {
+        transition += 1
+        let current = transition
+        guard let window = popover.contentViewController?.view.window, !reduceMotion else {
+            if opening { popover.contentViewController?.view.window?.alphaValue = 1 }
+            else { popover.close() }
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = opening ? 0.15 : 0.11
+            context.timingFunction = CAMediaTimingFunction(name: opening ? .easeOut : .easeIn)
+            window.animator().alphaValue = opening ? 1 : 0
+        } completionHandler: { [weak self] in
+            guard !opening else { return }
+            Task { @MainActor in
+                guard let self, self.transition == current, !self.wantsPanel else { return }
+                self.popover?.close()
+            }
+        }
+    }
+
+    private func watchOutsideClicks() {
+        guard outsideClicks.isEmpty else { return }
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        // Handle Escape even before SwiftUI has a focused control. An outside
+        // click still goes to its destination, including another app's menu.
+        let local = NSEvent.addLocalMonitorForEvents(matching: clicks.union(.keyDown)) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown {
+                guard event.keyCode == 53, self.wantsPanel else { return event }
+                self.setPanelVisible(false)
+                return nil
+            }
+            guard let window = event.window, window !== self.item.button?.window,
+                  window !== self.popover?.contentViewController?.view.window else { return event }
+            self.setPanelVisible(false)
+            return event
+        }
+        let global = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
+            guard let self, let button = self.item.button, let window = button.window else { return }
+            // A menu bar hosted by another process may forward the press.
+            let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+            if !icon.contains(NSEvent.mouseLocation) { self.setPanelVisible(false) }
+        }
+        outsideClicks = [local, global].compactMap { $0 }
+    }
+
+    private func stopWatchingClicks() {
+        outsideClicks.forEach { NSEvent.removeMonitor($0) }
+        outsideClicks.removeAll()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        // AppKit can suspend an inactive window's animation. Never depend on
+        // a pending fade completion to dismiss after switching apps.
+        if popover?.isShown == true { popover.close() }
     }
 
     func popoverDidShow(_ notification: Notification) {
+        guard wantsPanel else { popover.close(); return }
+        let window = popover.contentViewController?.view.window
+        let animated = !reduceMotion
+        window?.alphaValue = animated ? 0 : 1
         model.setVisible(true)
-        // Request keyboard focus after presentation. AppKit owns the window.
         NSApp.activate(ignoringOtherApps: true)
-        popover.contentViewController?.view.window?.makeKey()
+        window?.makeKey()
+        // On first presentation AppKit still has to finish window setup.
+        // Starting the animation inside show() can skip its first frames.
+        guard animated else { return }
+        let current = transition
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.transition == current, self.wantsPanel else { return }
+            self.fadePanel(in: true)
+        }
     }
 
     func popoverWillClose(_ notification: Notification) {
-        let event = NSApp.currentEvent
-        dismissingMouseDown = event?.type == .leftMouseDown || event?.type == .rightMouseDown
-            ? event?.timestamp : nil
+        transition += 1
+        wantsPanel = false
+        item.button?.state = .off
+        stopWatchingClicks()
     }
 
     func popoverDidClose(_ notification: Notification) {
+        updateIcon()
         model.setVisible(false)
     }
 
     @objc private func showSettings() {
-        if popover.isShown { popover.close() }
+        setPanelVisible(false)
         if settings == nil {
             let host = NSHostingView(rootView: SettingsView(model: model, preferences: model.preferences))
             let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize),
@@ -198,14 +314,41 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if settings?.isVisible == true { settings?.makeKeyAndOrderFront(nil) }
-        else if !popover.isShown { showPanel() }
+        else { setPanelVisible(true) }
         return true
     }
 }
 
 #if DEBUG
 extension HomeTunnel {
-    // A direct performClick bypasses the transient popover's mouse-down handling.
+    private func checkSwitchLayout() {
+        Task {
+            model.preview(active: false)
+            try? await Task.sleep(for: .milliseconds(500))
+            setPanelVisible(true)
+            try? await Task.sleep(for: .milliseconds(500))
+            guard let host = popover.contentViewController?.view, let window = host.window else { exit(1) }
+            let initial = window.frame
+            let content = host.frame
+            for (active, switching) in [(false, true as Bool?), (true, nil), (true, false), (false, nil)] {
+                model.preview(active: active, switching: switching)
+                // Catch movement during the transition, even if the final
+                // frame returns to its original position.
+                for _ in 0..<20 {
+                    try? await Task.sleep(for: .milliseconds(16))
+                    guard popover.isShown, host.window === window, window.frame == initial,
+                          host.frame == content else {
+                        print(model.title, "expected:", initial, content, "actual:", window.frame, host.frame)
+                        exit(1)
+                    }
+                }
+                print(model.title, "stable:", window.frame, host.frame)
+            }
+            exit(0)
+        }
+    }
+
+    // Exercise button tracking and local event monitors with real down/up pairs.
     private func postStatusClick(right: Bool = false) {
         guard let button = item.button, let window = button.window else { return }
         let center = NSPoint(x: button.bounds.midX, y: button.bounds.midY)
@@ -222,6 +365,7 @@ extension HomeTunnel {
     private func checkPanel() {
         Task {
             try? await Task.sleep(for: .seconds(1))
+            let previousApp = NSWorkspace.shared.frontmostApplication
             postStatusClick()
             try? await Task.sleep(for: .seconds(4))
             print("Panel:", popover.isShown, popover.contentSize, "Status:", model.title,
@@ -236,24 +380,86 @@ extension HomeTunnel {
             let ready = model.canToggle && popover.isShown && fits
                 && popover.contentSize.width == PanelLayout.width + 2 * PanelLayout.inset
                 && popover.contentSize.height > 220
+            print("Reduce Motion:", reduceMotion, "Status button layer:", item.button?.layer != nil)
             for click in 2...7 {
                 postStatusClick(right: click == 5 || click == 6)
-                try? await Task.sleep(for: .milliseconds(click == 2 ? 400 : 150))
-                guard popover.isShown == !click.isMultiple(of: 2) else {
-                    print("Unexpected popover visibility after click", click)
-                    exit(1)
-                }
+                try? await Task.sleep(for: .milliseconds(300))
+                checkVisibility(!click.isMultiple(of: 2), "click \(click)")
             }
-            print("Status item: seven alternating open/close clicks passed")
+            // Start open. Reverse a close, then alternate bursts ending both
+            // open and closed. A stale completion must never close a reopen.
+            var expected = true
+            for count in [2, 3, 2, 5, 7, 3] {
+                for index in 0..<count {
+                    postStatusClick(right: index % 3 == 2)
+                    expected.toggle()
+                    try? await Task.sleep(for: .milliseconds(35))
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+                checkVisibility(expected, "burst of \(count)")
+            }
+            guard let window = popover.contentViewController?.view.window,
+                  let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                      timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                      context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                      isARepeat: false, keyCode: 53) else { exit(1) }
+            NSApp.postEvent(escape, atStart: false)
+            try? await Task.sleep(for: .milliseconds(300))
+            checkVisibility(false, "Escape")
+            postStatusClick()
+            try? await Task.sleep(for: .milliseconds(300))
+            checkVisibility(true, "reopen after Escape")
+            print("Status item: alternating clicks, rapid reversals and Escape passed")
             guard ready else { exit(1) }
-            await checkSettings()
+            await checkSettings(returningTo: previousApp)
         }
     }
 
-    private func checkSettings() async {
+    private func checkVisibility(_ visible: Bool, _ step: String) {
+        let window = popover.contentViewController?.view.window
+        guard wantsPanel == visible, popover.isShown == visible,
+              item.button?.state == (visible ? .on : .off),
+              outsideClicks.isEmpty == !visible,
+              !visible || (window?.isVisible == true && window?.alphaValue == 1) else {
+            print("Unexpected panel state after", step, "requested:", wantsPanel, "shown:", popover.isShown,
+                  "button:", item.button?.state.rawValue as Any, "alpha:", window?.alphaValue as Any)
+            exit(1)
+        }
+    }
+
+    private func checkSettings(returningTo previousApp: NSRunningApplication? = nil) async {
         showSettings()
         try? await Task.sleep(for: .milliseconds(800))
         guard let window = settings, let host = window.contentView else { exit(1) }
+        if CommandLine.arguments.contains("--check-panel") {
+            checkVisibility(false, "Settings")
+            postStatusClick()
+            try? await Task.sleep(for: .milliseconds(350))
+            checkVisibility(true, "open over Settings")
+            // Click blank padding in another HomeTunnel window.
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                guard let click = NSEvent.mouseEvent(with: type, location: NSPoint(x: 5, y: 5),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                    clickCount: 1, pressure: 1) else { exit(1) }
+                NSApp.postEvent(click, atStart: false)
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+            checkVisibility(false, "outside click")
+            postStatusClick()
+            try? await Task.sleep(for: .milliseconds(300))
+            checkVisibility(true, "before deactivation")
+            if let previousApp, previousApp != .current, !previousApp.isTerminated {
+                NSApp.yieldActivation(to: previousApp)
+                previousApp.activate()
+                try? await Task.sleep(for: .milliseconds(500))
+                checkVisibility(false, "return to previous app")
+            } else {
+                applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
+                checkVisibility(false, "resign active callback")
+            }
+            print("Status item: Settings, outside dismissal and deactivation passed")
+        }
         @MainActor func fitsSettings() -> Bool {
             host.layoutSubtreeIfNeeded()
             print("Settings bounds:", host.bounds.size, "required:", host.fittingSize)

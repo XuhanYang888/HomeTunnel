@@ -210,6 +210,9 @@ final class TunnelModel: ObservableObject {
     }
 
     func setVisible(_ visible: Bool, settings: Bool = false) {
+        #if DEBUG
+        if CommandLine.arguments.contains("--check-switch-layout") { return }
+        #endif
         if settings { settingsOpen = visible }
         else {
             open = visible
@@ -512,7 +515,8 @@ extension TunnelModel {
         preferences.error = "Allow HomeTunnel under Login Items in System Settings."
     }
 
-    func preview(active: Bool) {
+    func preview(active: Bool, switching: Bool? = nil) {
+        self.switching = switching
         provider = .tailscale
         usingBackup = false
         backupEnabled = false
@@ -526,6 +530,7 @@ extension TunnelModel {
         status = try! Status(data: Data(json.utf8))
         address.finish("203.0.113.42")
         latency = "18 ms"
+        if switching != nil { clearIP(); clearPing() }
     }
 
 }

@@ -9,13 +9,13 @@ Route your Mac's internet traffic through a home Mac with one menu bar switch. H
 
 ## Install
 
-The 1.1.0 source adds NetBird and Keep Awake. For these features, [build from source](#build-and-verify) if the latest release is still 1.0.5.
+HomeTunnel 1.1.0 adds [NetBird and optional backup](#netbird-and-optional-backup), automatic DNS switching and [Keep Awake](#keep-awake).
 
 1. Install [Tailscale](https://tailscale.com/download/mac) on both Macs and sign in to the same tailnet. Keep the home Mac awake, advertise it as an [exit node](https://tailscale.com/docs/features/exit-nodes?tab=macos), and approve it in the Tailscale admin console.
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.0.5-macOS-arm64.zip.sha256` in that folder.
+The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.1.0-macOS-arm64.zip.sha256` in that folder.
 
 ## Using the app
 

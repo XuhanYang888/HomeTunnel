@@ -14,7 +14,15 @@ Reviewed SwiftUI and AppKit source, the supplied image, new renders, and the liv
 | Medium, fixed | A green online dot could appear while the route was off. Only the routing state gets a colored indicator now. Device availability and latency stay on the device row. | `toggles.md › Best practices` — “Make sure the visual differences in a toggle’s state are obvious.” |
 | Low, fixed | Row icons and labels now share columns. One divider separates information from commands. Settings guidance uses leading alignment and changes after saving a network. | `layout.md › Visual hierarchy` — “Align elements to make them easier to scan”. See `Panel.swift` and `Settings.swift`. |
 
+## Menu bar interaction
+
+The house remains the connection indicator. The native selection highlight shows when the panel is open. HomeTunnel keeps the popover because it combines independent routing and Keep Awake switches with live status and a copy action. See `the-menu-bar.md › Menu bar extras` and `popovers.md › Best practices`.
+
+One click used to reach both transient dismissal and the button action. The button now owns the toggle. Outside clicks, Escape and focus loss dismiss the popover. The icon and panel stay anchored while the entire panel fades. My timing choices are 150 ms to open, 110 ms to close and 140 ms for the icon highlight. A new click can reverse a fade. Reduce Motion skips these effects. See `motion.md › Providing feedback` — “Let people cancel motion.” See also `accessibility.md › Cognitive` and `Sources/HomeTunnel/App.swift:164–268`.
+
 ## Verification and limits
+
+Run `.build/debug/HomeTunnel --check-panel` and repeat with `--reduce-motion` to exercise the reduced-motion branch without changing system preferences. The checks post AppKit events to the app, including left and right clicks, bursts spaced 35 ms apart, Escape and an outside click in Settings. They check the icon selection, window opacity, visibility and dismissal. These are synthetic inputs on one Mac.
 
 Contrast values compare foreground and background pixels in the rendered IP and footer regions, converted to sRGB. They describe these sample renders. Live system material varies with the desktop. In 1.1.0 the menu with the Keep Awake control and public IPv4 row measured 328 × 320 pt. The landscape starts at (8, 8) and measures 312 × 144 pt. Settings fits its contents without a scroll view. The Tailscale setup measured 460 × 532 pt, grew to 460 × 552 pt with a login warning, then returned to the initial size. The NetBird setup with multiple warnings grew to 460 × 589 pt. Run the debug executable with `--check-settings` to verify this behavior.
 
