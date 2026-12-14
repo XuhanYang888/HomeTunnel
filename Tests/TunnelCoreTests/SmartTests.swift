@@ -1,0 +1,261 @@
+import Foundation
+import Testing
+@testable import TunnelCore
+@testable import HomeTunnel
+
+private func target(_ authority: String) -> WebTarget? {
+    WebTarget(Data("CONNECT \(authority) HTTP/1.1\r\nHost: ignored\r\n\r\n".utf8))
+}
+
+@Test func smartValidatesConnectAuthorityAndKeepsLocalNamesDirect() {
+    #expect(target("Media.Example.COM.:443")?.host == "media.example.com")
+    #expect(target("cdn.example.com:443")?.canTryHome == true)
+    for host in ["localhost", "mini.local", "printer", "box.home.arpa", "desktop.ts.net",
+                 "127.0.0.1", "[::1]", "10.0.1.2", "100.64.0.2", "0.0.0.0", "a.internal"] {
+        #expect(target(host + ":443")?.canTryHome == false)
+    }
+    for bad in ["", ":443", "example.com", "host:22", "host:80", "foo..com:443",
+                "user@host:443", "x/secret:443", "foo\nbar:443", "a\0.com:443", "host:22:443",
+                "[::1%en0]:443", String(repeating: "x", count: 64) + ".com:443"] {
+        #expect(target(bad) == nil, "Accepted \(bad.debugDescription)")
+    }
+    #expect(WebTarget(Data("GET https://example.com/ HTTP/1.1\r\n\r\n".utf8)) == nil)
+    #expect(WebTarget(Data(repeating: 65, count: 16_385)) == nil)
+}
+
+@Test func smartCacheIsExactEphemeralAndIgnoresSlowSuccess() {
+    var cache = SmartCache()
+    let now = ContinuousClock.now
+    func prefers(_ host: String, _ elapsed: Int = 0) -> Bool {
+        cache.prefersHome(host, now: now + .seconds(elapsed))
+    }
+    cache.remember("example.com", directFailed: false, now: now)
+    #expect(!prefers("example.com"))
+    cache.remember("example.com", directFailed: true, now: now)
+    #expect(prefers("example.com", 899))
+    #expect(!prefers("cdn.example.com"))
+    #expect(!prefers("example.com", 900))
+    cache.remember("example.com", directFailed: true, now: now)
+    cache.forget("example.com")
+    #expect(!prefers("example.com"))
+}
+
+@Test func smartSSHRequiresTrustedHostAndUsesOnlyPrivateSockets() throws {
+    func arguments(_ address: String, _ account: String) throws -> [String] {
+        try HomeRelay.arguments(address: address, user: account, alias: "100.64.0.1", local: "/tmp/first", remote: "/tmp/second")
+    }
+    let args = try arguments("100.64.0.2", "alex")
+    #expect(args.contains("BatchMode=yes") && args.contains("StrictHostKeyChecking=yes"))
+    #expect(args.contains("HostKeyAlias=100.64.0.1"))
+    #expect(args.contains("/tmp/first:/tmp/second"))
+    #expect(!args.contains("-D") && !args.contains("-R"))
+    #expect(throws: TunnelError.self) { try arguments("-V", "alex") }
+    #expect(throws: TunnelError.self) { try arguments("100.64.0.2", "-p") }
+    #expect(throws: TunnelError.self) { try arguments("100.64.0.2", "a b") }
+}
+
+private final class ProxyFixture {
+    let suite = "app.hometunnel.smart.\(UUID().uuidString)"
+    let defaults: UserDefaults
+    var config: [String: Any] = ["ExceptionsList": ["*.local"]]
+    var writes = [[String]]()
+    var primary = true
+    var refuseDisable = false
+    var failedWrite = false
+    init() { defaults = UserDefaults(suiteName: suite)! }
+    deinit { defaults.removePersistentDomain(forName: suite) }
+
+    func make() -> WiFiProxy {
+        WiFiProxy(defaults: defaults, read: { [self] _ in
+            ProxyState(id: "wifi-id", name: "Wi-Fi", config: config, primary: primary)
+        }, effective: { [self] in config }, run: { [self] args in
+            writes.append(args)
+            if args[0] == "-setsecurewebproxystate" {
+                if refuseDisable { throw TunnelError.message("Denied") }
+                config["HTTPSEnable"] = 0
+            } else {
+                config["HTTPSProxy"] = args[2]
+                config["HTTPSPort"] = Int(args[3])
+                config["HTTPSEnable"] = args[2].isEmpty ? 0 : 1
+                if failedWrite { throw TunnelError.message("Confirmation lost") }
+            }
+        })
+    }
+}
+
+@Test func smartProxyNeverReplacesExistingUserSettings() async {
+    for settings in [["HTTPEnable": 1], ["HTTPSEnable": 1], ["SOCKSEnable": 1], ["ProxyAutoConfigEnable": 1],
+                     ["ProxyAutoDiscoveryEnable": 1], ["HTTPSRequiresPassword": 1], ["HTTPSPort": 1234]] {
+        let f = ProxyFixture()
+        f.config = settings
+        let proxy = f.make()
+        await #expect(throws: TunnelError.self) { try await proxy.enable(port: 55555) }
+        #expect(f.writes.isEmpty && !proxy.needsRestore)
+    }
+}
+
+@Test func smartProxyRestoresAfterLostConfirmationAndRelaunch() async throws {
+    let f = ProxyFixture()
+    let proxy = f.make()
+    f.failedWrite = true
+    await #expect(throws: TunnelError.self) { try await proxy.enable(port: 55555) }
+    #expect(proxy.isActive)
+    f.failedWrite = false
+    f.primary = false
+    f.refuseDisable = true
+    await #expect(throws: TunnelError.self) { try await proxy.restore() }
+    #expect(proxy.needsRestore)
+    f.refuseDisable = false
+    try await f.make().restore()
+    #expect(!proxy.needsRestore)
+    #expect(f.config["HTTPSEnable"] as? Int == 0)
+    #expect(f.config["HTTPSProxy"] as? String == "")
+    #expect(f.config["ExceptionsList"] as? [String] == ["*.local"])
+    let writes = f.writes
+    try await proxy.restore()
+    #expect(f.writes == writes)
+}
+
+@Test func smartProxyRespectsProxyEditedDuringSession() async throws {
+    let f = ProxyFixture()
+    let proxy = f.make()
+    try await proxy.enable(port: 55555)
+    #expect(proxy.isActive)
+    f.config["HTTPSPort"] = 60000
+    try await proxy.restore()
+    #expect(f.writes.count == 1)
+    #expect(f.config["HTTPSEnable"] as? Int == 1)
+    #expect(!proxy.needsRestore)
+}
+
+private actor FakeSmart: SmartRoutingService {
+    var started: [Provider] = []
+    var stopped = 0
+    var healthy = false
+    func recover() {}
+    func start(destination: SmartDestination, user: String) {
+        started.append(destination.provider)
+        healthy = true
+    }
+    func stop() { stopped += 1; healthy = false }
+    func countIfHealthy() -> Int? { healthy ? 3 : nil }
+    func clearCache() {}
+    func drop() { healthy = false }
+}
+
+@Test @MainActor func smartModeNeverChangesExitsAndStopsOnLinkLoss() async throws {
+    for online in [true, false] {
+        let suite = "app.hometunnel.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("nb", forKey: "netBirdExit")
+        defaults.set("peer", forKey: "netBirdPeer")
+        defaults.set(["nb", "peer"], forKey: "testedExit")
+        defaults.set(true, forKey: "backup")
+        let ts = FakeProvider("ts", online: online)
+        let nb = FakeProvider("nb")
+        let smart = FakeSmart()
+        let router = Routing(tailscale: ts, netBird: nb, check: { $0 == nil })
+        let model = TunnelModel(defaults: defaults, smart: smart, makeRouter: { _ in router })
+        #expect(model.mode == .full)
+        model.chooseMode(.smart)
+        await model.refresh()
+        model.toggle()
+        for _ in 0..<250 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        await model.refresh()
+        #expect(model.active && model.routeVerified && model.homeConnections == 3)
+        #expect(model.usingBackup == !online)
+        #expect(await smart.started == [online ? .tailscale : .netBird])
+        model.chooseMode(.full)
+        #expect(model.mode == .smart)
+        await smart.drop()
+        await model.refresh()
+        for _ in 0..<250 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(!model.active && !model.usingBackup && model.provider == .tailscale)
+        #expect(model.commandError != nil)
+        #expect(await smart.stopped == 1)
+        #expect(await ts.changes.isEmpty)
+        #expect(await nb.changes.isEmpty)
+        try await model.stop()
+    }
+}
+
+@Test func smartPreflightRefusesAnyExitOrConflictingVPN() async {
+    for (tsID, nbID, direct) in [("ts", nil, true), (nil, "nb", true), (nil, nil, false)] as [(String?, String?, Bool)] {
+        let ts = FakeProvider("ts", selected: tsID)
+        let nb = FakeProvider("nb", selected: nbID)
+        let router = Routing(tailscale: ts, netBird: nb, check: { _ in direct })
+        await #expect(throws: TunnelError.self) {
+            try await router.smartDestination(.tailscale, id: "ts", backupID: "nb", trustedPrimary: nil)
+        }
+        #expect(await ts.changes.isEmpty)
+        #expect(await nb.changes.isEmpty)
+    }
+}
+
+@Test @MainActor func smartRoutingFollowsSelectedWiFiWithoutSelectingAnExit() async throws {
+    final class SampleWiFi: WiFiReading {
+        var current: String? = "Office"
+        var accessGranted = true
+        func capture(_ completion: @escaping (String?) -> Void) { completion(current) }
+    }
+    let suite = "app.hometunnel.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(RoutingMode.smart.rawValue, forKey: "routingMode")
+    defaults.set("ts", forKey: "node")
+    WiFiSettings(networks: WiFiNetworks(["Campus"]), enabled: true).save(to: defaults)
+    let wifi = SampleWiFi()
+    let primary = FakeProvider("ts")
+    let backup = FakeProvider("nb")
+    let router = Routing(tailscale: primary, netBird: backup, check: { $0 == nil })
+    let smart = FakeSmart()
+    let model = TunnelModel(defaults: defaults, wifi: wifi, smart: smart, makeRouter: { _ in router })
+    model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+    await model.refresh()
+    await model.refresh()
+    #expect(!model.active)
+    for name in ["Campus", "Office"] {
+        wifi.current = name
+        await model.refresh()
+        await model.refresh()
+        for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.active == (name == "Campus"))
+    }
+    #expect(await smart.started == [.tailscale])
+    #expect(await smart.stopped == 1)
+    #expect(await primary.changes.isEmpty)
+    #expect(await backup.changes.isEmpty)
+    try await model.stop()
+}
+
+@Test @MainActor func explicitSmartResumeIsOneShotAndCannotSelectFullTunnel() async throws {
+    for mode in [RoutingMode.smart, .full] {
+        let suite = "app.hometunnel.test.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(mode.rawValue, forKey: "routingMode")
+        defaults.set("ts", forKey: "node")
+        let primary = FakeProvider("ts")
+        let backup = FakeProvider("nb")
+        let router = Routing(tailscale: primary, netBird: backup, check: { $0 == nil })
+        let smart = FakeSmart()
+        let model = TunnelModel(defaults: defaults, smart: smart, resumeSmart: true, makeRouter: { _ in router })
+        await model.refresh()
+        #expect(!model.busy && !model.active)
+        model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+        await model.refresh()
+        for _ in 0..<150 where model.busy || (mode == .smart && !model.active) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.active == (mode == .smart))
+        if model.active { model.toggle() }
+        for _ in 0..<150 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        await model.refresh()
+        #expect(!model.busy && !model.active)
+        #expect(await smart.started.count == (mode == .smart ? 1 : 0))
+        #expect(await primary.changes.isEmpty)
+        #expect(await backup.changes.isEmpty)
+        try await model.stop()
+    }
+}

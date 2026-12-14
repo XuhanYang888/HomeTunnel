@@ -70,6 +70,40 @@ public struct Routing: Sendable {
         } catch TunnelError.inactive { return }
     }
 
+    /// Smart Routing uses only the mesh peer. Never select, release or
+    /// replace an exit here. Require two offline reports before falling back.
+    public func smartDestination(_ provider: Provider, id: String, backupID: String?,
+                                 trustedPrimary: String?) async throws -> SmartDestination {
+        let primary = client(provider)
+        let first = try await primary.prepare(id: id)
+        guard first.activeID == nil, let home = first.home(savedID: id), home.available,
+              let address = home.address else {
+            throw TunnelError.message("Disconnect other exits and check your home device.")
+        }
+        try await requireIdle(provider.other)
+        guard await check(nil) else { throw TunnelError.message("Disconnect the current VPN exit to use Smart Routing.") }
+        if home.online {
+            var alias: String?
+            if provider == .netBird, let trustedPrimary,
+               let ts = try? await tailscale.status() {
+                alias = ts.home(savedID: trustedPrimary)?.address
+            }
+            return SmartDestination(provider: provider, status: first, address: address, alias: alias)
+        }
+        guard provider == .tailscale, let backupID else { throw TunnelError.message("Your home device is offline.") }
+        try await Task.sleep(for: .milliseconds(450))
+        let second = try await primary.status()
+        guard second.activeID == nil, let same = second.home(savedID: id), same.available,
+              same.address == address else { throw CancellationError() }
+        if same.online { return SmartDestination(provider: provider, status: second, address: address, alias: nil) }
+        let spare = try await netBird.prepare(id: backupID)
+        guard spare.activeID == nil, let peer = spare.home(savedID: backupID), peer.online,
+              peer.available, let ip = peer.address else {
+            throw TunnelError.message("Check the backup home peer in NetBird.")
+        }
+        return SmartDestination(provider: .netBird, status: spare, address: ip, alias: address)
+    }
+
     public func disconnect(_ provider: Provider, id: String) async throws -> Status {
         let result = try await client(provider).set(false, id: id)
         if provider == .netBird { try await dns?.update(.finish) }

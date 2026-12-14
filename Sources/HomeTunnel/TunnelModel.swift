@@ -13,6 +13,11 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var routeVerified = false
     @Published private(set) var awake = false
     @Published private(set) var powerError: String?
+    @Published private(set) var mode: RoutingMode
+    @Published private(set) var sshUser: String
+    @Published private(set) var homeConnections = 0
+    @Published private var smartConnected = false
+    private let smart: any SmartRoutingService
     private let power = KeepAwake()
     private let defaults: UserDefaults
     private let wifi: any WiFiReading
@@ -28,10 +33,16 @@ final class TunnelModel: ObservableObject {
     private var physicalInterfaces: Set<String> = []
     private var onWiFi = false
     private var lastNetworkName: Data?
+    private var resumeSmart: Bool
 
     init(defaults: UserDefaults = .standard, wifi: (any WiFiReading)? = nil,
+         smart: any SmartRoutingService = SmartRouting(), resumeSmart: Bool = false,
          makeRouter: @escaping (String?) -> Routing = { Routing(peerID: $0) }) {
         self.defaults = defaults
+        self.smart = smart
+        self.resumeSmart = resumeSmart
+        mode = RoutingMode(rawValue: defaults.string(forKey: "routingMode") ?? "") ?? .full
+        sshUser = defaults.string(forKey: "sshUser") ?? NSUserName()
         self.wifi = wifi ?? WiFi()
         self.makeRouter = makeRouter
         peerID = defaults.string(forKey: "netBirdPeer")
@@ -44,6 +55,7 @@ final class TunnelModel: ObservableObject {
         let backup = defaults.bool(forKey: "usingBackup") ||
             (managed != nil && managed == defaults.string(forKey: "netBirdExit") &&
              defaults.string(forKey: "provider") != Provider.netBird.rawValue)
+        if backup { mode = .full }
         usingBackup = backup
         let initial = backup ? Provider.netBird : Provider(rawValue: defaults.string(forKey: "provider") ?? "") ?? .tailscale
         provider = initial
@@ -122,17 +134,19 @@ final class TunnelModel: ObservableObject {
         guard provider == .netBird, !active, let address = node?.address else { return false }
         return status?.peers.contains(where: { $0.address == address && $0.onDemand }) == true
     }
-    var active: Bool { homeID != nil && status?.activeID == homeID }
+    var active: Bool { mode == .smart ? smartConnected : homeID != nil && status?.activeID == homeID }
     var interrupted: Bool { active && (!routeVerified || node?.online != true || dnsError != nil) }
-    var otherNode: Bool { status?.activeID != nil && !active }
+    var otherNode: Bool { status?.activeID != nil && (mode == .smart || !active) }
     var busy: Bool { switching != nil }
     var canToggle: Bool {
-        !busy && !sleeping && !otherNode && (active || (node?.available == true && (node?.online == true || onDemand || backupID != nil)))
+        !busy && !sleeping && (active || (!otherNode && node?.available == true &&
+            (node?.online == true || onDemand || backupID != nil)))
     }
     var issue: String? {
         if let dnsError { return dnsError }
         if let failure { return failure }
         guard status != nil else { return nil }
+        if mode == .smart && otherNode { return "Disconnect the exit in \(provider.rawValue) before starting Smart Routing." }
         if otherNode { return "Another exit is selected. Disconnect it in \(provider.rawValue)." }
         if provider == .netBird && node != nil && node?.address == nil {
             return "Choose the home peer for this NetBird exit in Settings."
@@ -157,6 +171,7 @@ final class TunnelModel: ObservableObject {
         if failure != nil { return "Unavailable" }
         if otherNode { return "Other exit node" }
         if status == nil { return "Checking…" }
+        if mode == .smart { return interrupted ? "Interrupted" : (active ? "Smart Routing" : "Smart Routing off") }
         if active { return interrupted ? "Interrupted" : "Connected" }
         return "Disconnected"
     }
@@ -193,7 +208,7 @@ final class TunnelModel: ObservableObject {
         lastNetworkName = name
         receivedInitialPath = true
         if !initial { networkChanged() }
-        else if monitoringWiFi { schedule() }
+        else if monitoringWiFi || resumeSmart { schedule() }
     }
 
     func willSleep() {
@@ -211,7 +226,9 @@ final class TunnelModel: ObservableObject {
         transition?.cancel()
         await transition?.value
         await periodic?.value
-        try await router.suspendDNS()
+        async let dns: Void = router.suspendDNS()
+        try await smart.stop()
+        try await dns
     }
 
     func wake() {
@@ -221,6 +238,7 @@ final class TunnelModel: ObservableObject {
 
     func networkChanged() {
         networkChange?.cancel()
+        if smartConnected { Task { await smart.clearCache() } }
         clearIP()
         clearPing()
         networkChange = Task {
@@ -259,8 +277,9 @@ final class TunnelModel: ObservableObject {
             while !Task.isCancelled {
                 await refresh()
                 let monitorDNS = (provider == .netBird && active) || dnsError != nil
-                let monitorRoute = monitoringWiFi || monitorDNS || (routeOrigin != nil && backupEnabled)
-                let delay = policy.needsConfirmation ? 1 : (open || settingsOpen ? 5 : (monitorRoute ? 10 : 45))
+                let monitorRoute = smartConnected || monitoringWiFi || monitorDNS || (routeOrigin != nil && backupEnabled)
+                let delay = policy.needsConfirmation ? 1 : (open && smartConnected ? 2 :
+                    (open || settingsOpen ? 5 : (monitorRoute ? 10 : 45)))
                 try? await Task.sleep(for: .seconds(delay))
             }
         }
@@ -271,26 +290,42 @@ final class TunnelModel: ObservableObject {
         let version = revision
         let service = router
         do {
+            if !smartConnected { try await smart.recover() }
+            guard version == revision, !Task.isCancelled else { return }
             let latest = try await service.client(provider).status()
-            let verified = await service.verified(latest)
+            let count = smartConnected ? await smart.countIfHealthy() : nil
+            let verified = mode == .smart ? count != nil : await service.verified(latest)
             guard version == revision, !Task.isCancelled else { return }
             var warning: String?
             do { try await service.refreshDNS(provider, status: latest, verified: verified) }
             catch { warning = error.localizedDescription }
             guard version == revision, !Task.isCancelled else { return }
             if dnsError != warning { dnsError = warning }
-            if usingBackup && latest.activeID == nil {
+            if let count, count != homeConnections { homeConnections = count }
+            if mode == .full && usingBackup && latest.activeID == nil {
                 display(.tailscale)
                 schedule()
                 return
             }
             apply(latest, verified: verified)
+            // An updater can explicitly resume an active Smart session once.
+            // Leave selected networks under the normal Wi-Fi rule's control.
+            if resumeSmart && receivedInitialPath {
+                resumeSmart = false
+                let hasRule = automatic && currentSSID.map(wifiSettings.networks.contains) == true
+                if mode == .smart, onWiFi, !hasRule, !active, canToggle {
+                    toggle()
+                    return
+                }
+            }
             let selectedWiFi = updateAutomation()
             if !busy, let origin = routeOrigin, active, node?.online == false, node?.available == true,
                origin == .manual || selectedWiFi,
                backupID != nil, !fallbackAttempted {
                 fallbackAttempted = true
                 change(to: true, origin: origin, replacingOwned: true)
+            } else if smartConnected && !busy && commandError == nil && (otherNode || !verified || node?.online != true) {
+                change(to: false, afterStop: "Smart Routing stopped. Check Wi-Fi and the home SSH connection.")
             }
         } catch {
             guard version == revision, !Task.isCancelled else { return }
@@ -303,6 +338,7 @@ final class TunnelModel: ObservableObject {
             if status != nil { clearIP(); clearPing() }
             status = nil
             failure = problem
+            if smartConnected && commandError == nil { change(to: false) }
             policy.invalidateSample()
         }
         if open && !busy { measure() }
@@ -320,7 +356,7 @@ final class TunnelModel: ObservableObject {
         let routeChanged = status?.activeID != latest.activeID
         let wasInterrupted = interrupted
         if routeChanged && latest.activeID != nil { commandError = nil }
-        if latest.activeID != homeID || latest.activeID == nil { routeOrigin = nil }
+        if mode == .full && (latest.activeID != homeID || latest.activeID == nil) { routeOrigin = nil }
         if failure != nil { failure = nil }
         if status != latest { status = latest }
         if routeVerified != verified { routeVerified = verified }
@@ -332,7 +368,7 @@ final class TunnelModel: ObservableObject {
         revision += 1
         provider = next
         usingBackup = backup
-        defaults.set(backup, forKey: "usingBackup")
+        if mode == .full { defaults.set(backup, forKey: "usingBackup") }
         homeID = defaults.string(forKey: Self.nodeKey(next))
         status = nil
         failure = nil
@@ -341,6 +377,26 @@ final class TunnelModel: ObservableObject {
         routeVerified = false
         clearIP()
         clearPing()
+    }
+
+    func chooseMode(_ next: RoutingMode) {
+        guard !busy, !active, next != mode else { return }
+        revision += 1
+        resumeSmart = false
+        mode = next
+        defaults.set(next.rawValue, forKey: "routingMode")
+        commandError = nil
+        routeVerified = false
+        policy = WiFiPolicy()
+        if automatic && onWiFi { policy.manualChange(on: currentSSID) }
+        clearIP()
+        schedule()
+    }
+
+    func setSSHUser(_ user: String) {
+        guard !busy, !active else { return }
+        sshUser = user
+        defaults.set(user, forKey: "sshUser")
     }
 
     func chooseProvider(_ next: Provider) {
@@ -372,6 +428,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func toggle() {
+        resumeSmart = false
         guard canToggle || switching == true else { schedule(); return }
         if automatic && onWiFi { policy.manualChange(on: currentSSID) }
         if switching == true {
@@ -382,7 +439,8 @@ final class TunnelModel: ObservableObject {
         change(to: !active)
     }
 
-    private func change(to enabled: Bool, origin: Origin = .manual, replacingOwned: Bool = false) {
+    private func change(to enabled: Bool, origin: Origin = .manual, replacingOwned: Bool = false,
+                        afterStop: String? = nil) {
         guard !busy, !stopping, let id = homeID else { return }
         revision += 1
         switching = enabled
@@ -402,6 +460,10 @@ final class TunnelModel: ObservableObject {
                 switching = nil
                 transition = nil
                 schedule()
+            }
+            if mode == .smart {
+                await switchSmart(enabled, origin: origin, replacingOwned: replacingOwned, id: id, afterStop: afterStop)
+                return
             }
             do {
                 if enabled {
@@ -441,6 +503,48 @@ final class TunnelModel: ObservableObject {
         }
     }
 
+    private func switchSmart(_ enabled: Bool, origin: Origin, replacingOwned: Bool,
+                             id: String, afterStop: String?) async {
+        do {
+            if smartConnected || !enabled {
+                try await smart.stop()
+                clearSmart()
+            }
+            guard enabled else { commandError = afterStop; return }
+            let primary = backupReady ? defaults.string(forKey: "node") : nil
+            let destination = try await router.smartDestination(provider, id: id, backupID: backupID,
+                                                                 trustedPrimary: primary)
+            try Task.checkCancellation()
+            try await smart.start(destination: destination, user: sshUser)
+            try Task.checkCancellation()
+            if destination.provider != provider { display(destination.provider, backup: true) }
+            smartConnected = true
+            routeOrigin = origin
+            if !replacingOwned { fallbackAttempted = false }
+            apply(destination.status, verified: true)
+        } catch {
+            let original = error
+            do {
+                try await smart.stop()
+                clearSmart()
+                if !(original is CancellationError) { commandError = original.localizedDescription }
+            } catch {
+                // Keep Off available while a system proxy needs cleanup.
+                smartConnected = true
+                routeVerified = false
+                commandError = error.localizedDescription
+            }
+        }
+    }
+
+    private func clearSmart() {
+        smartConnected = false
+        homeConnections = 0
+        routeVerified = false
+        routeOrigin = nil
+        if usingBackup { display(.tailscale) }
+    }
+
     func retry() {
         commandError = nil
         schedule()
@@ -469,7 +573,7 @@ final class TunnelModel: ObservableObject {
                 }
             }
         } else if node?.online != true { clearPing() }
-        if address.needsRefresh() { checkIP() }
+        if mode == .full && address.needsRefresh() { checkIP() }
     }
 
     private func clearIP() {
@@ -479,7 +583,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func checkIP() {
-        guard open, showIP, !interrupted, ipTask == nil, !busy, networkChange == nil else { return }
+        guard mode == .full, open, showIP, !interrupted, ipTask == nil, !busy, networkChange == nil else { return }
         address.begin()
         ipTask = Task {
             let result = try? await Tailscale.publicIP()
@@ -527,7 +631,9 @@ final class TunnelModel: ObservableObject {
     private func updateAutomation() -> Bool {
         guard monitoringWiFi else { return false }
         let current = currentSSID
-        lastNetworkName = current.map { Data($0.utf8) }
+        let name = current.map { Data($0.utf8) }
+        if smartConnected && name != lastNetworkName { Task { await smart.clearCache() } }
+        lastNetworkName = name
         let warning: String?
         if !wifi.accessGranted {
             warning = "Allow HomeTunnel in System Settings → Privacy & Security → Location Services to read Wi-Fi names."
@@ -539,8 +645,8 @@ final class TunnelModel: ObservableObject {
         if wifiWarning != warning { wifiWarning = warning }
 
         let route: WiFiPolicy.Route = active && routeOrigin == .automatic ? .automatic :
-            (status?.activeID == nil ? .idle : .other)
-        let ready = canToggle && (active || provider != .netBird || backupReady)
+            (!active && status?.activeID == nil ? .idle : .other)
+        let ready = canToggle && (active || provider != .netBird || backupReady || mode == .smart)
         if let desired = policy.observe(ssid: current, networks: wifiSettings.networks,
                                         route: route, routable: ready) {
             change(to: desired, origin: .automatic)
@@ -551,6 +657,14 @@ final class TunnelModel: ObservableObject {
 
 #if DEBUG
 extension TunnelModel {
+    func previewSmart() {
+        mode = .smart
+        sshUser = "alex"
+        smartConnected = true
+        homeConnections = 4
+        routeVerified = true
+    }
+
     func previewNetworks(_ names: [String]) {
         wifiSettings = WiFiSettings(networks: WiFiNetworks(names), enabled: true)
     }
@@ -567,6 +681,11 @@ extension TunnelModel {
 
     func preview(active: Bool, switching: Bool? = nil) {
         self.switching = switching
+        failure = nil
+        wifiWarning = nil
+        preferences.error = nil
+        mode = .full
+        smartConnected = false
         provider = .tailscale
         usingBackup = false
         backupEnabled = false

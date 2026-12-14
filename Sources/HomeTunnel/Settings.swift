@@ -30,14 +30,16 @@ struct SettingsView: View {
                     }
                 }
                 .accessibilityLabel("Toggle home routing with Control Option H")
-                Divider()
-                Toggle(isOn: $model.showIP) {
-                    Text("Show public IP address").frame(maxWidth: .infinity, alignment: .leading)
+                if model.mode == .full {
+                    Divider()
+                    Toggle(isOn: $model.showIP) {
+                        Text("Show public IP address").frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 5) {
                     if let error = preferences.error { warning(error) }
-                    note("HomeTunnel checks your IP via ipify.org while the menu is open.")
+                    if model.mode == .full { note("HomeTunnel checks your IP via ipify.org while the menu is open.") }
                 }
             }
             autoConnect
@@ -90,6 +92,19 @@ struct SettingsView: View {
     private var connection: some View {
         settingsGroup("Connection") {
             HStack {
+                Text("Routing")
+                Spacer()
+                Picker("Routing", selection: Binding(get: { model.mode }, set: model.chooseMode)) {
+                    ForEach(RoutingMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 232)
+                .disabled(model.busy || model.active)
+                .help(model.active ? "Disconnect to change routing" : "Route all traffic or retry individual HTTPS connections")
+            }
+            Divider()
+            HStack {
                 Text("Provider")
                 Spacer()
                 Picker("Provider", selection: Binding(get: { model.provider }, set: model.chooseProvider)) {
@@ -134,12 +149,24 @@ struct SettingsView: View {
                     .labelsHidden().frame(maxWidth: 275, alignment: .trailing).buttonStyle(.borderless)
                     .disabled(model.active || model.busy)
                 }
-            } else if let address = model.node?.address {
+            } else if model.mode == .full, let address = model.node?.address {
                 Divider()
                 HStack {
                     Text("Device address")
                     Spacer()
                     Text(address).monospacedDigit().foregroundStyle(detail).textSelection(.enabled)
+                }
+            }
+            if model.mode == .smart {
+                Divider()
+                HStack {
+                    Text("Home Mac username").fixedSize()
+                    Spacer()
+                    TextField("Account name", text: Binding(get: { model.sshUser }, set: model.setSSHUser))
+                        .frame(width: 196).textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Home Mac SSH username")
+                        .autocorrectionDisabled()
+                        .disabled(model.active || model.busy)
                 }
             }
             if model.provider == .tailscale && (model.backupReady || model.backupEnabled) {
@@ -152,7 +179,13 @@ struct SettingsView: View {
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 if let issue = model.issue { note(issue) }
-                if model.usingBackup {
+                if model.mode == .smart {
+                    if model.active {
+                        note("HTTPS uses Wi-Fi first. Slow or failed connections try home. Disconnect to change routing.")
+                    } else {
+                        note("Smart Routing uses a temporary Wi-Fi HTTPS proxy. Slow or failed connections try home via SSH. Your home Mac needs Remote Login, a trusted SSH key and Python 3.")
+                    }
+                } else if model.usingBackup {
                     note("Using the NetBird backup. Disconnect to return to Tailscale.")
                 } else if model.provider == .netBird {
                     if model.needsExitSetup {
@@ -165,9 +198,9 @@ struct SettingsView: View {
                     Link("Set up a NetBird exit node", destination: URL(string: "https://docs.netbird.io/use-cases/remote-access/exit-nodes")!)
                         .font(.callout)
                 } else if model.backupReady || model.backupEnabled {
-                    note("During a switch, traffic may briefly use the local network. Verify home internet and DNS before enabling backup.")
+                    note(model.active ? "Disconnect to change routing, providers or home devices." : "During a switch, traffic may briefly use the local network. Verify home internet and DNS before enabling backup.")
                 } else if model.active {
-                    note("Disconnect to change providers or home devices.")
+                    note("Disconnect to change routing, providers or home devices.")
                 }
             }
         }

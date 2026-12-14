@@ -57,6 +57,15 @@ func renderPreviews() {
             model.previewSetup()
             snapshot(settings, "settings-netbird", dark: false)
             snapshot(settings, "settings-netbird-dark", dark: true)
+            model.preview(active: false)
+            model.previewNetworks(["Campus"])
+            model.previewSmart()
+            let frame = RoundedRectangle(cornerRadius: PanelLayout.previewRadius, style: .continuous)
+            let smartPanel = Panel(model: model, settings: {})
+                .background(Color(nsColor: .windowBackgroundColor), in: frame)
+                .containerShape(frame)
+            snapshot(smartPanel, "panel-smart", dark: true)
+            snapshot(settings, "settings-smart", dark: false)
         }
     }
 }

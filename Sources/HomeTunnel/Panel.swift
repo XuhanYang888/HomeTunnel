@@ -66,7 +66,17 @@ struct Panel: View {
                     }
                 }
                 .padding(.trailing, 8).frame(minHeight: 38)
-                if model.showIP {
+                if model.mode == .smart {
+                    HStack(spacing: 10) {
+                        symbol("arrow.triangle.branch")
+                        Text("Connections via home")
+                        Spacer()
+                        Text(model.active ? String(model.homeConnections) : "—")
+                            .monospacedDigit().foregroundStyle(detail)
+                    }
+                    .padding(.trailing, 8).frame(minHeight: 38)
+                    .help("Counts connections that received a TLS handshake reply via home across all apps this session. A page can use several connections.")
+                } else if model.showIP {
                     HStack(spacing: 10) {
                         symbol("globe")
                         Text("Public IP")
@@ -134,7 +144,7 @@ struct Panel: View {
                 Spacer()
                 Button { NSApp.terminate(nil) } label: { Text("Quit") }
                     .keyboardShortcut("q")
-                    .help("Quit HomeTunnel, stop Keep Awake and leave routing unchanged")
+                    .help(model.mode == .smart ? "Quit HomeTunnel and stop Smart Routing and Keep Awake" : "Quit HomeTunnel, stop Keep Awake and leave routing unchanged")
             }
             .foregroundStyle(detail)
             .buttonStyle(PanelButtonStyle())
@@ -186,7 +196,9 @@ struct Panel: View {
                     .frame(minHeight: 30)
                     .contentShape(Rectangle())
                     .disabled(!model.canToggle && model.switching != true)
-                    .help(model.switching == true ? "Cancel connection" : (model.active ? "Stop routing through home" : "Route internet through home"))
+                    .help(model.switching == true ? "Cancel connection" : (model.mode == .smart ?
+                        "Toggle Smart Routing for HTTPS connections" : (model.active ? "Stop routing through home" : "Route internet through home")))
+                    .accessibilityLabel(model.mode == .smart ? "Smart Routing" : "Route internet through home")
                     .accessibilityValue(model.title)
             }
             .padding(.horizontal, 16).padding(.top, 14)

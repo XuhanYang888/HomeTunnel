@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 import Combine
+import TunnelCore
 
 @main
 @MainActor
 final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
-    private let model = TunnelModel()
+    private let model = TunnelModel(resumeSmart: CommandLine.arguments.contains("--resume-smart-routing"))
     private var popover: NSPopover! = NSPopover()
     private var item: NSStatusItem!
     private var observer: AnyCancellable?
@@ -15,6 +16,14 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private var outsideClicks: [Any] = []
 
     static func main() {
+        let args = CommandLine.arguments
+        if args.count == 3, args[1] == "--watch-smart-proxy" {
+            Task.detached {
+                await SmartRouting.watchProxy(args[2])
+                exit(0)
+            }
+            dispatchMain()
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         #if DEBUG
@@ -120,7 +129,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             do { try await model.stop() }
             catch {
                 let alert = NSAlert(error: error)
-                alert.informativeText = "HomeTunnel will retry on its next launch. You can also enable Use Tailscale DNS settings in Tailscale."
+                alert.informativeText = "HomeTunnel will retry on its next launch. Check Wi-Fi proxy settings and your Tailscale DNS preference."
                 alert.runModal()
             }
             sender.reply(toApplicationShouldTerminate: true)
@@ -452,7 +461,16 @@ extension HomeTunnel {
             if let previousApp, previousApp != .current, !previousApp.isTerminated {
                 NSApp.yieldActivation(to: previousApp)
                 previousApp.activate()
-                try? await Task.sleep(for: .milliseconds(500))
+                // Activation is asynchronous. Distinguish a refused handoff
+                // from a panel that remains open after deactivation.
+                for _ in 0..<40 {
+                    if !NSApp.isActive && previousApp.isActive { break }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
+                guard !NSApp.isActive, previousApp.isActive else {
+                    print("macOS did not transfer focus to the previous app")
+                    exit(1)
+                }
                 checkVisibility(false, "return to previous app")
             } else {
                 applicationDidResignActive(Notification(name: NSApplication.didResignActiveNotification))
