@@ -1,6 +1,6 @@
 # HomeTunnel
 
-Route your Mac's internet traffic through a home Mac with one menu bar switch. HomeTunnel controls a Tailscale exit node. It runs on the laptop and needs no SSH credentials or extra helper on the home Mac.
+Route your Mac's internet traffic through a home Mac with one menu bar switch. HomeTunnel controls a Tailscale or NetBird exit node. It runs on the laptop. Both Macs use the official client for the chosen provider. HomeTunnel needs no SSH credentials.
 
 <p align="center">
   <img src="Docs/Direct.png" width="328" alt="HomeTunnel disconnected in light mode">
@@ -8,6 +8,8 @@ Route your Mac's internet traffic through a home Mac with one menu bar switch. H
 </p>
 
 ## Install
+
+The 1.1.0 source adds NetBird and Keep Awake. For these features, [build from source](#build-and-verify) if the latest release is still 1.0.5.
 
 1. Install [Tailscale](https://tailscale.com/download/mac) on both Macs and sign in to the same tailnet. Keep the home Mac awake, advertise it as an [exit node](https://tailscale.com/docs/features/exit-nodes?tab=macos), and approve it in the Tailscale admin console.
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
@@ -17,13 +19,23 @@ The downloadable app is ad hoc signed and has no Apple notarization. macOS may b
 
 ## Using the app
 
-The outline means home routing is off. The filled house means Tailscale has selected your online home device. Option-click the house to toggle directly. The app only changes the exit node setting. Turning it off keeps Tailscale connected, and quitting the app leaves the current route in place. Press Escape to dismiss the menu. Command-W closes the menu or Settings.
+The outline means the selected provider is idle. A filled house means the configured home exit is online and two IPv4 route checks point to its tunnel interface. Option-click the house to toggle directly. Turning it off leaves the provider connected. Quitting HomeTunnel leaves the current route in place, restores any Tailscale DNS preference it changed and releases Keep Awake. Press Escape to dismiss the menu. Command-W closes the menu or Settings.
 
-HomeTunnel remembers the only eligible device by its stable Tailscale ID. Another active exit node must be turned off in Tailscale first.
+HomeTunnel remembers the only eligible device by its stable Tailscale ID. Disconnect an active exit before changing providers. HomeTunnel checks for a conflicting route before enabling an exit.
 
-An amber switch means the selected home device is offline. Turn the switch off to return to direct routing.
+An amber switch means the selected exit could not be verified. Check the provider or turn off the switch to return to direct routing.
 
-The device row measures round-trip time with a Tailscale ping while the menu is visible. Click the public IPv4 address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
+The device row measures round-trip time with a Tailscale ping or shows the NetBird peer latency while the menu is visible. Click the public IPv4 address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
+
+## Keep Awake
+
+Open the menu bar house and turn on **Keep Awake**. The Mac running HomeTunnel stays awake during inactivity until you turn it off or quit. The display can still sleep, and the Mac can still lock. Closing the lid, choosing Sleep or running out of power can put it to sleep. The switch starts off on each launch, works even when routing is unavailable, and never changes the home Mac.
+
+## NetBird and optional backup
+
+Assign an enabled all-domain nameserver to the laptop in NetBird. With home routing off, choose **Settings → Provider → NetBird**. Select the home exit network and its peer. Connect once from the menu, check your home public IP and DNS, then disconnect. Switch back to Tailscale to opt into **Use NetBird if Tailscale is offline**. See the [setup guide and limitations](Docs/NetBird.md).
+
+HomeTunnel automatically checks DNS for both manual and backup NetBird connections. If Tailscale DNS takes priority, HomeTunnel temporarily disables **Use Tailscale DNS settings** on the laptop and checks that macOS has switched to NetBird. Disconnecting restores the original preference. Leave HomeTunnel running to keep it managing DNS.
 
 ## Optional features
 
@@ -53,10 +65,6 @@ swiftc -parse-as-library -I .build/debug Scripts/RouteCheck.swift .build/debug/T
 ```
 
 For an independent check, compare the home public address with the laptop’s address on a phone hotspot before and after connecting. With home routing enabled the address should match home. Keep the home Mac on its usual network.
-
-## Roadmap
-
-[NetBird integration plan](Docs/NetBird.md) covers manual provider selection and an optional backup route. The current release uses Tailscale only.
 
 ## License
 

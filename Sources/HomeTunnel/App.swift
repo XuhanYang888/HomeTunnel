@@ -65,10 +65,21 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         model.preferences.shortcut.action = { [weak self] in self?.quickSwitch() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(woke),
                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(sleeping),
+                                                         name: NSWorkspace.willSleepNotification, object: nil)
         updateIcon()
         model.start()
         #if DEBUG
         if CommandLine.arguments.contains("--check-panel") { checkPanel() }
+        if CommandLine.arguments.contains("--check-awake") {
+            Task {
+                model.keepAwake(true)
+                guard model.awake && model.powerError == nil else { exit(1) }
+                try? await Task.sleep(for: .seconds(2))
+                model.keepAwake(false)
+                exit(!model.awake && model.powerError == nil ? 0 : 1)
+            }
+        }
         if CommandLine.arguments.contains("--check-settings") {
             Task {
                 try? await Task.sleep(for: .seconds(1))
@@ -78,20 +89,34 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         #endif
     }
 
-    @objc private func woke() { model.networkChanged() }
+    @objc private func woke() { model.wake() }
+    @objc private func sleeping() { model.willSleep() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        model.keepAwake(false)
         // Release AppKit's popover window before the app closes its own windows.
         popover?.close()
         popover?.delegate = nil
         popover = nil
-        return .terminateNow
+        // A second copy exits before installing a status item. It must never
+        // undo the DNS override held by the running copy.
+        guard item != nil else { return .terminateNow }
+        Task {
+            do { try await model.stop() }
+            catch {
+                let alert = NSAlert(error: error)
+                alert.informativeText = "HomeTunnel will retry on its next launch. You can also enable Use Tailscale DNS settings in Tailscale."
+                alert.runModal()
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private var lastIconState = ""
 
     private func updateIcon() {
-        let state = model.title + (model.issue == nil ? "" : "!")
+        let state = model.title + (model.issue == nil ? "" : "!") + (model.awake ? " · Keep Awake" : "")
         guard lastIconState != state else { return }
         lastIconState = state
         let symbol = model.busy ? "arrow.triangle.2.circlepath" :
@@ -99,7 +124,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "HomeTunnel")
         icon?.isTemplate = true
         item.button?.image = icon
-        item.button?.toolTip = "HomeTunnel · \(model.title)\nOption-click to toggle"
+        item.button?.toolTip = "HomeTunnel · \(state)\nOption-click to toggle"
         item.button?.setAccessibilityValue(model.title)
     }
 
@@ -123,8 +148,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private func quickSwitch() {
-        guard !model.busy else { return }
-        if model.canToggle { model.toggle() }
+        if model.canToggle || model.switching == true { model.toggle() }
         else if !popover.isShown { showPanel() }
     }
 
@@ -246,8 +270,11 @@ extension HomeTunnel {
         try? await Task.sleep(for: .milliseconds(350))
         let passed = window.isVisible && initial && expanded && fitsSettings()
             && host.bounds.height == height
+        model.previewSetup()
+        try? await Task.sleep(for: .milliseconds(350))
+        let setupFits = fitsSettings() && window.screen?.visibleFrame.contains(window.frame) == true
         settings?.close()
-        exit(passed ? 0 : 1)
+        exit(passed && setupFits ? 0 : 1)
     }
 }
 #endif

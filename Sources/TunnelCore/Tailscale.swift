@@ -1,17 +1,15 @@
 import Foundation
 import Darwin
 
-public struct Tailscale: Sendable {
+public struct Tailscale: RoutingClient {
     public static let app = URL(fileURLWithPath: "/Applications/Tailscale.app")
     private let run: @Sendable ([String]) async throws -> Data
 
     public init() {
         run = { arguments in
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try Self.invoke(arguments) })
-                }
-            }
+            try await CommandOutput.read(Self.command(arguments), failure: arguments.first == "set"
+                ? "Tailscale couldn’t change the exit node. Check its settings."
+                : "Couldn’t reach Tailscale. Check that it’s running.")
         }
     }
 
@@ -30,35 +28,24 @@ public struct Tailscale: Sendable {
         return process
     }
 
-    private static func invoke(_ arguments: [String]) throws -> Data {
-        let process = command(arguments)
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch {
-            throw TunnelError.message("Install Tailscale in Applications to continue.")
-        }
-        let timeout = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        let forceStop = DispatchWorkItem {
-            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 7, execute: timeout)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 9, execute: forceStop)
-        defer { timeout.cancel(); forceStop.cancel() }
-        let output = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw TunnelError.message(arguments.first == "set"
-                ? "Tailscale couldn’t change the exit node. Check its settings."
-                : "Couldn’t reach Tailscale. Check that it’s running.")
-        }
-        return output
-    }
-
     public func status() async throws -> Status {
         try Status(data: await run(["status", "--json"]))
+    }
+
+    func acceptsDNS() async throws -> Bool {
+        struct Preferences: Decodable { let TailscaleDNS: Bool }
+        let data = try await run(["dns", "status", "--json"])
+        guard let prefs = try? JSONDecoder().decode(Preferences.self, from: data) else {
+            throw TunnelError.message("Can’t read the DNS preference. Check your Tailscale version.")
+        }
+        return prefs.TailscaleDNS
+    }
+
+    func setDNS(_ enabled: Bool) async throws {
+        guard (try? await run(["set", "--accept-dns=\(enabled)"])) != nil,
+              (try? await acceptsDNS()) == enabled else {
+            throw TunnelError.message("Tailscale couldn’t switch DNS. Check its DNS settings.")
+        }
     }
 
     @discardableResult
@@ -72,7 +59,7 @@ public struct Tailscale: Sendable {
             if let after = try? await status(), after.activeID == (enabled ? id : nil) { return after }
             try await Task.sleep(for: .milliseconds(200))
         } while ContinuousClock.now < deadline
-        throw TunnelError.message("Tailscale hasn’t confirmed the change. Check the connection.")
+        throw TunnelError.unconfirmed("Tailscale hasn’t confirmed the change. Check the connection.")
     }
 
     public func latency(to node: Node) async -> String? {

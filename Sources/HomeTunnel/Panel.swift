@@ -27,9 +27,11 @@ struct Panel: View {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                     Text(issue).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    if model.failure != nil || model.otherNode || model.status?.nodes.isEmpty == true {
-                        Button("Tailscale") { NSWorkspace.shared.open(Tailscale.app) }
-                    } else if model.commandError != nil {
+                    if model.needsExitSetup {
+                        Link("Set Up", destination: TunnelModel.netBirdPeers)
+                    } else if model.failure != nil || model.otherNode || model.status?.nodes.isEmpty == true {
+                        Button(model.provider.installed ? "Open" : "Install", action: model.openProvider)
+                    } else if model.commandError != nil || model.dnsError != nil {
                         Button("Refresh") { model.retry() }
                     }
                 }
@@ -38,17 +40,24 @@ struct Panel: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     symbol("macmini")
-                    Text(model.node?.name ?? "Home device")
-                        .lineLimit(1).truncationMode(.middle)
-                        .help(model.node?.name ?? "Home device")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(model.deviceName)
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(model.deviceName)
+                        if model.provider == .netBird || model.backupEnabled {
+                            Text(model.usingBackup ? "NetBird backup" : model.provider.rawValue)
+                                .font(.caption).foregroundStyle(detail)
+                        }
+                    }
                     Spacer(minLength: 4)
                     if let node = model.node {
-                        Text(node.online ? model.latency ?? "Online" : "Offline")
+                        let detailText = node.online ? model.latency ?? "Online" : (model.onDemand ? "On demand" : "Offline")
+                        Text(detailText)
                             .monospacedDigit().foregroundStyle(detail)
                             .fixedSize()
                             .help("Round-trip time to \(node.name)")
                             .accessibilityLabel(node.online && model.latency != nil ? "Latency" : "Device status")
-                            .accessibilityValue(node.online ? model.latency ?? "Online" : "Offline")
+                            .accessibilityValue(detailText)
                     } else if model.status != nil && model.status?.nodes.isEmpty == false && !model.active {
                         Button("Choose…", action: settings).buttonStyle(.link).frame(minHeight: 28)
                     } else {
@@ -94,6 +103,23 @@ struct Panel: View {
                     }
                     .frame(minHeight: 38)
                 }
+                HStack(spacing: 10) {
+                    symbol(model.awake ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    Text("Keep Awake")
+                    Spacer()
+                    Toggle("Keep Awake", isOn: Binding(get: { model.awake }, set: model.keepAwake))
+                    .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                    .tint(.accentColor)
+                    .background {
+                        if model.awake { Capsule().fill(Color.accentColor).padding(1).allowsHitTesting(false) }
+                    }
+                    .help("Prevent idle sleep until switched off or HomeTunnel quits. The display can still sleep.")
+                }
+                .padding(.trailing, 8).frame(minHeight: 38)
+                if let message = model.powerError {
+                    Text(message).font(.callout).foregroundStyle(detail)
+                        .fixedSize(horizontal: false, vertical: true).padding(.bottom, 6)
+                }
             }
             .padding(.leading, 14).padding(.trailing, 6).padding(.vertical, 5)
             Divider().padding(.horizontal, 14)
@@ -108,7 +134,7 @@ struct Panel: View {
                 Spacer()
                 Button { NSApp.terminate(nil) } label: { Text("Quit") }
                     .keyboardShortcut("q")
-                    .help("Quit HomeTunnel and leave Tailscale routing unchanged")
+                    .help("Quit HomeTunnel, stop Keep Awake and leave routing unchanged")
             }
             .foregroundStyle(detail)
             .buttonStyle(PanelButtonStyle())
@@ -146,7 +172,7 @@ struct Panel: View {
                 .foregroundStyle(ink)
                 Spacer()
                 Toggle("Route internet through home", isOn: Binding(get: { requested }, set: { value in
-                    if model.canToggle && value != model.active { model.toggle() }
+                    if value != requested { model.toggle() }
                 }))
                     .toggleStyle(.switch).labelsHidden().controlSize(.regular)
                     .tint(switchColor)
@@ -159,9 +185,8 @@ struct Panel: View {
                     }
                     .frame(minHeight: 30)
                     .contentShape(Rectangle())
-                    .disabled(!model.canToggle && !model.busy)
-                    .allowsHitTesting(!model.busy)
-                    .help(model.active ? "Stop routing through home" : "Route internet through home")
+                    .disabled(!model.canToggle && model.switching != true)
+                    .help(model.switching == true ? "Cancel connection" : (model.active ? "Stop routing through home" : "Route internet through home"))
                     .accessibilityValue(model.title)
             }
             .padding(.horizontal, 16).padding(.top, 14)

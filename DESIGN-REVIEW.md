@@ -16,7 +16,7 @@ Reviewed SwiftUI and AppKit source, the supplied image, new renders, and the liv
 
 ## Verification and limits
 
-Contrast values compare foreground and background pixels in the rendered IP and footer regions, converted to sRGB. They describe these sample renders. Live system material varies with the desktop. On the test Mac the connected menu measured 328 × 282 pt. The landscape starts at (8, 8) and measures 312 × 144 pt. Settings fits its contents without a scroll view. In the connected state the content measured 460 × 522 pt, grew to 460 × 542 pt with a login warning, then returned to the initial size. Run the debug executable with `--check-settings` to verify this behavior.
+Contrast values compare foreground and background pixels in the rendered IP and footer regions, converted to sRGB. They describe these sample renders. Live system material varies with the desktop. In 1.1.0 the menu with the Keep Awake control and public IPv4 row measured 328 × 320 pt. The landscape starts at (8, 8) and measures 312 × 144 pt. Settings fits its contents without a scroll view. The Tailscale setup measured 460 × 532 pt, grew to 460 × 552 pt with a login warning, then returned to the initial size. The NetBird setup with multiple warnings grew to 460 × 589 pt. Run the debug executable with `--check-settings` to verify this behavior.
 
 Before and after captures of the native popover with sample data confirmed that version 1.0.1 exposed only 302 × 256 pt of the 328 × 282 pt host. Version 1.0.2 exposes the entire host. Run `.build/debug/HomeTunnel --check-panel` after building the debug app to check that the native safe area contains the host bounds.
 

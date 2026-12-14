@@ -41,6 +41,9 @@ func renderPreviews() {
                 .background(Color(nsColor: .windowBackgroundColor))
             snapshot(settings, "settings", dark: false)
             snapshot(settings, "settings-dark", dark: true)
+            model.previewSetup()
+            snapshot(settings, "settings-netbird", dark: false)
+            snapshot(settings, "settings-netbird-dark", dark: true)
         }
     }
 }

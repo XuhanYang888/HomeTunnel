@@ -9,39 +9,8 @@ struct SettingsView: View {
     private var detail: Color { .primary.opacity(contrast == .increased ? 1 : 0.78) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            settingsGroup("Connection") {
-                HStack {
-                    Text("Home device").fixedSize()
-                    Spacer()
-                    Picker("Home device", selection: Binding(get: { model.homeID ?? "" }, set: { model.select($0) })) {
-                        if model.node == nil { Text("Choose an exit node").tag(model.homeID ?? "") }
-                        ForEach(model.status?.nodes ?? []) { node in
-                            Text(node.name + (node.online ? "" : " (Offline)")).tag(node.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 240, alignment: .trailing)
-                    .buttonStyle(.borderless)
-                    .disabled(model.busy || model.active || model.status?.nodes.isEmpty != false)
-                }
-                Divider()
-                HStack(spacing: 8) {
-                    Text("Tailscale")
-                    Spacer()
-                    if let address = model.node?.address {
-                        Text(address).monospacedDigit().foregroundStyle(detail).textSelection(.enabled)
-                    }
-                    Button { NSWorkspace.shared.open(Tailscale.app) } label: {
-                        Image(systemName: "arrow.up.forward.app").frame(width: 28, height: 28).contentShape(Rectangle())
-                    }.buttonStyle(.borderless).help("Open Tailscale").accessibilityLabel("Open Tailscale")
-                }
-            } footer: {
-                if let issue = model.issue { note(issue) }
-                else if model.active { note("Disconnect to change your home device.") }
-            }
-
+        VStack(alignment: .leading, spacing: 16) {
+            connection
             settingsGroup("General") {
                 Toggle(isOn: Binding(get: { preferences.login }, set: preferences.changeLogin)) {
                     Text("Launch at login").frame(maxWidth: .infinity, alignment: .leading)
@@ -100,6 +69,92 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: true)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             preferences.login = Preferences.launchEnabled
+        }
+    }
+
+    private var connection: some View {
+        settingsGroup("Connection") {
+            HStack {
+                Text("Provider")
+                Spacer()
+                Picker("Provider", selection: Binding(get: { model.provider }, set: model.chooseProvider)) {
+                    ForEach(Provider.allCases, id: \.self) { provider in
+                        Text(provider.rawValue).tag(provider)
+                    }
+                }
+                .labelsHidden().pickerStyle(.segmented).frame(width: 196)
+                .disabled(model.busy || model.active)
+                Button(action: model.openProvider) {
+                    Image(systemName: "arrow.up.forward.app").frame(width: 28, height: 28).contentShape(Rectangle())
+                }.buttonStyle(.borderless)
+                    .help("Open \(model.provider.rawValue)").accessibilityLabel("Open \(model.provider.rawValue)")
+            }
+            Divider()
+            let label = model.provider == .tailscale ? "Home device" : "Exit network"
+            HStack {
+                Text(label).fixedSize()
+                Spacer()
+                Picker(label, selection: Binding(get: { model.homeID ?? "" }, set: model.select)) {
+                    if model.node == nil { Text("Choose an exit").tag(model.homeID ?? "") }
+                    ForEach(model.status?.nodes ?? []) { node in
+                        Text(node.name).tag(node.id)
+                    }
+                }
+                .labelsHidden().frame(maxWidth: 240, alignment: .trailing).buttonStyle(.borderless)
+                .disabled(model.busy || model.active || model.status?.nodes.isEmpty != false)
+            }
+            if model.provider == .netBird, let peers = model.status?.peers, !peers.isEmpty {
+                Divider()
+                HStack {
+                    Text("Home peer")
+                    Spacer()
+                    Picker("Home peer", selection: Binding(get: { model.peerID ?? "" }, set: model.choosePeer)) {
+                        if !peers.contains(where: { $0.id == model.peerID }) {
+                            Text("Choose a peer").tag(model.peerID ?? "")
+                        }
+                        ForEach(peers) { peer in
+                            Text("\(peer.name) · \(peer.address)").tag(peer.id)
+                        }
+                    }
+                    .labelsHidden().frame(maxWidth: 275, alignment: .trailing).buttonStyle(.borderless)
+                    .disabled(model.active || model.busy)
+                }
+            } else if let address = model.node?.address {
+                Divider()
+                HStack {
+                    Text("Device address")
+                    Spacer()
+                    Text(address).monospacedDigit().foregroundStyle(detail).textSelection(.enabled)
+                }
+            }
+            if model.provider == .tailscale && (model.backupReady || model.backupEnabled) {
+                Divider()
+                Toggle(isOn: Binding(get: { model.backupEnabled }, set: model.changeBackup)) {
+                    Text("Use NetBird if Tailscale is offline").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .disabled(model.busy)
+            }
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let issue = model.issue { note(issue) }
+                if model.usingBackup {
+                    note("Using the NetBird backup. Disconnect to return to Tailscale.")
+                } else if model.provider == .netBird {
+                    if model.needsExitSetup {
+                        Link("Open NetBird Peers", destination: TunnelModel.netBirdPeers).font(.callout)
+                    } else if model.backupReady {
+                        note("Switch back to Tailscale while disconnected to enable NetBird as a backup.")
+                    } else if model.failure == nil {
+                        note("Connect once through your home peer to make NetBird available as a backup.")
+                    }
+                    Link("Set up a NetBird exit node", destination: URL(string: "https://docs.netbird.io/use-cases/remote-access/exit-nodes")!)
+                        .font(.callout)
+                } else if model.backupReady || model.backupEnabled {
+                    note("During a switch, traffic may briefly use the local network. Verify home internet and DNS before enabling backup.")
+                } else if model.active {
+                    note("Disconnect to change providers or home devices.")
+                }
+            }
         }
     }
 

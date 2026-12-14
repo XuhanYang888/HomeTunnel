@@ -1,39 +1,43 @@
-# NetBird integration plan
+# NetBird setup and backup
 
-**Next phase proposal** · HomeTunnel 1.0.5 supports Tailscale only.
+HomeTunnel 1.1.0 uses Tailscale by default. NetBird is optional and works as a manually selected provider or as a backup for Tailscale. Keep the home Mac awake and connected. The Keep Awake switch in HomeTunnel affects only the Mac running HomeTunnel.
 
-Keep one menu bar switch. Tailscale stays the default. A user who has set up NetBird on both Macs can opt in to a second route through the same home Mac. A different provider may help on networks where one service is unavailable. Both can fail, and neither guarantees connectivity.
+## Set up the two Macs
 
-## 1. Prove the route on two Macs
+1. Install the [official NetBird client](https://netbird.io/download) on each Mac. Choose **Connect** and use the same NetBird account. Check that each Mac sees the other as connected. Keep sign-in and keys in NetBird.
+2. Open [NetBird Peers](https://app.netbird.io/peers), select the home Mac and click **Add Exit Node**. This makes it the [routing peer](https://docs.netbird.io/manage/networks/how-routing-peers-work) for an [exit node](https://docs.netbird.io/use-cases/remote-access/exit-nodes). Offer the exit to a group containing the laptop. Leave **Auto Apply** off. Grant access to the routing peer and follow the NetBird DNS guidance for an ALL-domain resolver. Check whether the DNS configuration also affects the direct connection.
+3. Disconnect existing exit nodes. In **HomeTunnel → Settings**, select **NetBird**. Choose the exit network and the matching home peer. HomeTunnel can pick a single available exit and peer automatically. Select explicitly if there are multiple options.
+4. Turn on the HomeTunnel switch. For a meaningful test, connect the laptop to an independent network such as a phone hotspot and leave the home Mac on home internet. Compare the laptop’s public address with the home Mac's. Check DNS and IPv6 separately. Confirm ordinary browsing works and that turning the switch off restores direct access.
 
-- Install and sign in using the official NetBird clients. Keep login and keys in NetBird. Record the macOS and client versions used for testing.
-- Configure the home Mac as a [routing peer](https://docs.netbird.io/manage/networks/how-routing-peers-work). Offer one [exit node](https://docs.netbird.io/use-cases/remote-access/exit-nodes) to a group containing only the laptop. Leave Auto Apply off. Configure an appropriate DNS server for ALL domains and verify behavior with the exit selected and deselected.
-- Start on a phone hotspot with both exit nodes off. Record the direct route and compare it with the home Mac's egress. Select the NetBird exit manually. Check public IPv4, IPv6 routing or blocking, a harmless DNS restriction and a normal HTTPS page. Deselect the exit and verify that routes and DNS return to baseline.
-- Repeat with Tailscale running but its exit turned off. Check for overlapping peer addresses, competing DNS settings and default routes. Confirm local peer access and test a [relayed connection](https://docs.netbird.io/help/troubleshooting-relayed-connections) separately from a direct one. Stop here if the clients cannot coexist reliably.
+If HomeTunnel shows **On demand**, the peer is idle. When you request the exit, HomeTunnel sends two pings to the configured NetBird address, then confirms the peer identity and connection before switching routes. Opening the menu does not wake idle NetBird peers.
 
-## 2. Add manual provider selection
+The CLI exposes network IDs separately from peer identity. HomeTunnel saves both locally and checks that exactly one peer carries the selected IPv4 exit and that its key matches. It checks two IPv4 routes against the local tunnel address. These checks cannot verify IPv6 or establish that an external network permits the service.
 
-1. Extract an async routing interface in TunnelCore for status, selecting a specific exit, clearing that exit and reporting health. Adapt the current Tailscale client first. Preserve existing preferences, Wi-Fi overrides and CLI launch behavior.
-2. Implement a NetBird adapter using the supported [CLI](https://docs.netbird.io/get-started/cli). Verify the installed version and executable path, including Finder launches. Decode `netbird status --json` and correlate the peer with the exit listed by `netbird networks ls`. Capture sanitized test fixtures before choosing a parser. Require stable peer and network IDs and reject ambiguous mappings.
-3. Select or deselect only the configured exit. Verify the client supports targeted changes that preserve unrelated networks. Re-read both providers and system routes after changes. Never clear all networks, sign users out, request admin credentials, or take over another active exit.
-4. Add a provider choice in Settings. Bind each provider to its own saved exit. Show the active provider alongside the device when a backup is configured. Keep the menu switch, Option-click, shortcut and automatic Wi-Fi policy on one serialized command path.
+## Automatic DNS switching
 
-## 3. Add opt-in fallback after manual switching is reliable
+In the NetBird dashboard, assign an enabled [nameserver for all domains](https://docs.netbird.io/use-cases/remote-access/exit-nodes) to a group containing the laptop. Leave match domains empty. This assignment can affect the laptop even when its exit is off. HomeTunnel checks for it before connecting or releasing a Tailscale exit for backup.
 
-- Preflight the backup and snapshot both clients. Retry a transient status failure once with a bounded timeout. Trigger fallback only for confirmed provider unavailability while the user wants home routing. An IP lookup failure, slow ping, login prompt or intentional disconnect must never trigger it.
-- If the primary exit is active, release it only when HomeTunnel owns the selection. Confirm it is inactive before selecting the backup. Warn at opt-in that traffic can use the local network during a transition. HomeTunnel does not provide a kill switch.
-- Verify the selected exit, online peer and expected network routes before showing Connected. On a partial failure, undo only changes made by this attempt, restore the prior usable selection when safe, and show the observed state. If ownership is uncertain, stop and offer recovery instructions.
-- Cancel pending attempts on manual Off, a network change or sleep. Reconcile from live state on wake and launch. Stay on a healthy backup until the next connection or an explicit user choice. Avoid automatic back-and-forth switching.
+After verifying the NetBird route, HomeTunnel checks the default macOS resolver. If Tailscale takes priority, HomeTunnel temporarily turns off [Use Tailscale DNS settings](https://tailscale.com/docs/features/client/manage-preferences) on the laptop. MagicDNS names may stop resolving during that time. HomeTunnel checks that macOS actually selected NetBird DNS before showing Connected. If the check fails during connection, HomeTunnel attempts to undo both changes. It leaves Wi-Fi settings and any existing Tailscale DNS opt-out alone.
 
-## Release checks
+Disconnecting, losing the verified route or quitting restores the preference for the original Tailscale account. Quitting keeps the exit selected, so DNS may change while HomeTunnel is closed. On launch, HomeTunnel checks the saved exit again, resumes DNS management for a verified connection and retries pending restoration. If a different Tailscale account is active, return to the original account to finish recovery.
 
-| Scenario | Pass condition |
-| --- | --- |
-| Existing Tailscale-only setup | No extra prompts or NetBird requirement. All current tests pass. |
-| Missing client, expired session, malformed CLI output or ambiguous peer | Settings explains the issue. Existing routes stay unchanged. |
-| Primary unavailable, backup available | One bounded attempt. The laptop uses home egress and the intended DNS path. |
-| Both fail, another VPN owns the route, or a user turns routing off during a switch | No false Connected state, repeated retries or changes to unrelated routes. |
-| Reopen, sleep, wake, change Wi-Fi and toggle rapidly | The interface matches live state. Manual overrides survive as documented. |
-| Both providers in Settings | Light and dark previews and the window fit check include setup and warning states. |
+The DNS check covers the default macOS resolver. Apps with their own encrypted DNS and domain-specific rules can use other resolvers.
 
-Ship manual selection first. Enable automatic fallback only after the two-Mac tests pass, including recovery after interruption.
+## Opt into backup
+
+After a successful NetBird connection through HomeTunnel, turn home routing off. Choose **Tailscale** in Settings and enable **Use NetBird if Tailscale is offline**. Leave both provider clients connected and keep their exit selections under HomeTunnel’s control.
+
+- If Tailscale reports the saved exit offline twice, HomeTunnel checks the saved NetBird peer before attempting a switch. It releases an active Tailscale exit for fallback only if it selected that route in this session. A restart leaves an existing selection in place.
+- Fallback is one-way. After a successful switch, the menu identifies the NetBird backup. Turn it off to return to Tailscale for the next connection. Changing the home peer or exit disables automatic fallback.
+- Login errors, unreadable provider status, an IP lookup failure and slow pings never trigger fallback. If a network blocks access to the Tailscale client completely, HomeTunnel may be unable to confirm that switching is safe. Check both clients manually.
+- Traffic may briefly use the local network during a transition or after a failed connection. HomeTunnel has no kill switch.
+
+## Compatibility and testing
+
+The adapter targets the [NetBird CLI](https://docs.netbird.io/get-started/cli) supplied with the macOS app. It also recognizes Homebrew and /usr/local/bin installations. The adapter appends one selected exit, preserves unrelated networks and refuses ambiguous route listings.
+
+On two Macs running NetBird 0.85.1, HomeTunnel activated an idle peer and selected a paired IPv4 and IPv6 exit. Both routes pointed to the NetBird interface, an HTTPS request succeeded and traffic counters increased on the home peer. A simulated offline report from Tailscale triggered a switch between the two live tunnels. Both Macs shared a home network, so this test did not establish connectivity from a restricted network.
+
+A temporary Wi-Fi DNS filter blocked a harmless test domain before connection. The page loaded after both manual NetBird selection and a simulated Tailscale outage with live NetBird backup. Disconnecting restored the filtered result. The check also covered quitting, relaunching and removing the exit in NetBird.
+
+Before relying on automatic backup, test both providers on your own Macs, including a network change, recovery after sleep and disconnection. If the networks overlap or either client reports a different active exit, resolve that conflict in the provider apps first.

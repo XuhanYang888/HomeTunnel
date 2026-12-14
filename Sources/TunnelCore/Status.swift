@@ -13,6 +13,21 @@ public struct Status: Equatable, Sendable {
     public let nodes: [Node]
     public let activeID: String?
 
+    public let localAddress: String?
+    public let peers: [NetBirdPeer]
+    let localID: String?
+    let hasDefaultDNS: Bool
+
+    init(nodes: [Node], activeID: String?, localAddress: String?, peers: [NetBirdPeer] = [],
+         hasDefaultDNS: Bool = false) {
+        self.nodes = nodes
+        self.activeID = activeID
+        self.localAddress = localAddress
+        self.peers = peers
+        self.localID = nil
+        self.hasDefaultDNS = hasDefaultDNS
+    }
+
     public init(data: Data) throws {
         let status: Report
         do {
@@ -21,19 +36,27 @@ public struct Status: Equatable, Sendable {
             throw TunnelError.message("Couldn’t read Tailscale’s status. Open Tailscale and check your connection.")
         }
         guard status.BackendState == "Running" else {
-            throw TunnelError.message(status.BackendState == "NeedsLogin"
-                ? "Sign in to Tailscale to continue." : "Connect Tailscale to continue.")
+            switch status.BackendState {
+            case "NeedsLogin": throw TunnelError.inactive("Sign in to Tailscale to continue.")
+            case "Stopped": throw TunnelError.inactive("Connect Tailscale to continue.")
+            default: throw TunnelError.message("Waiting for Tailscale to connect.")
+            }
         }
+        localAddress = status.Self?.TailscaleIPs?.first(where: { validIP($0, family: AF_INET) })
+            ?? status.TailscaleIPs?.first(where: { validIP($0, family: AF_INET) })
+        self.peers = []
+        localID = status.Self?.ID
+        hasDefaultDNS = false
         let peers = Array(status.Peer?.values ?? [:].values)
         activeID = status.ExitNodeStatus?.ID ?? peers.first(where: { $0.ExitNode == true })?.ID
         nodes = peers.compactMap { peer -> Node? in
             guard peer.ExitNodeOption == true || peer.ExitNode == true || peer.ID == status.ExitNodeStatus?.ID else { return nil }
             let ipv4 = peer.TailscaleIPs?.first(where: { validIP($0, family: AF_INET) })
             let name = peer.HostName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let online = (peer.ID == status.ExitNodeStatus?.ID ? status.ExitNodeStatus?.Online : nil) ?? peer.Online ?? false
+            let online = (peer.ID == status.ExitNodeStatus?.ID ? status.ExitNodeStatus?.Online : nil) ?? peer.Online
             return Node(id: peer.ID, name: name.isEmpty ? ipv4 ?? peer.ID : name,
-                        address: ipv4, online: online && peer.Expired != true,
-                        available: peer.ExitNodeOption == true && ipv4 != nil)
+                        address: ipv4, online: online == true && peer.Expired != true,
+                        available: peer.ExitNodeOption == true && ipv4 != nil && peer.Expired != true && online != nil)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -60,6 +83,8 @@ public struct Status: Equatable, Sendable {
 
 private struct Report: Decodable {
     let BackendState: String
+    let `Self`: PeerInfo?
+    let TailscaleIPs: [String]?
     let Peer: [String: PeerInfo]?
     let ExitNodeStatus: Exit?
     struct Exit: Decodable {
@@ -81,8 +106,14 @@ func validIP(_ string: String, family: Int32) -> Bool {
 
 public enum TunnelError: LocalizedError {
     case message(String)
+    case inactive(String)
+    case unconfirmed(String)
+    case dnsRestore
     public var errorDescription: String? {
-        switch self { case .message(let description): return description }
+        switch self {
+        case .message(let description), .inactive(let description), .unconfirmed(let description): return description
+        case .dnsRestore: return "Couldn’t restore DNS. Reconnect the original Tailscale account to retry."
+        }
     }
 }
 
