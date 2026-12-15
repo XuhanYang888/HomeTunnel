@@ -112,6 +112,21 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         if CommandLine.arguments.contains("--resume-keep-awake") { model.keepAwake(true) }
         updateIcon()
         #if DEBUG
+        if CommandLine.arguments.contains("--check-accessibility") {
+            model.preview(active: false)
+            Task { await checkAccessibility() }
+            return
+        }
+        if CommandLine.arguments.contains("--check-panel") {
+            model.preview(active: false)
+            checkPanel()
+            return
+        }
+        if CommandLine.arguments.contains("--check-settings") {
+            model.preview(active: false)
+            Task { await checkSettings() }
+            return
+        }
         if CommandLine.arguments.contains("--check-switch-layout") {
             checkSwitchLayout()
             return
@@ -119,7 +134,6 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         #endif
         model.start()
         #if DEBUG
-        if CommandLine.arguments.contains("--check-panel") { checkPanel() }
         if CommandLine.arguments.contains("--check-awake") {
             Task {
                 model.keepAwake(true)
@@ -127,12 +141,6 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
                 try? await Task.sleep(for: .seconds(2))
                 model.keepAwake(false)
                 exit(!model.awake && model.powerError == nil ? 0 : 1)
-            }
-        }
-        if CommandLine.arguments.contains("--check-settings") {
-            Task {
-                try? await Task.sleep(for: .seconds(1))
-                await checkSettings()
             }
         }
         #endif
@@ -164,22 +172,24 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         return .terminateLater
     }
 
-    private var lastIconState = ""
     private var lastSymbol: StatusIcon?
 
     private func updateIcon() {
-        let showProgress = (model.busy || model.reconnecting) && !wantsPanel && popover?.isShown != true
+        let message = model.issue ?? model.automationWarning
+        let warning = message != nil
+        let showProgress = !warning && (model.busy || model.reconnecting) && !wantsPanel && popover?.isShown != true
         let symbol: StatusIcon = showProgress ? .switching :
-            (model.issue != nil ? .warning : (model.active ? .connected : .disconnected))
+            (warning ? .warning : (model.active && !model.mayGoDirect ? .connected : .disconnected))
         if symbol != lastSymbol {
             lastSymbol = symbol
             item.button?.image = symbol.image
         }
-        let state = model.title + (model.issue == nil ? "" : "!") + (model.awake ? " · Keep Awake" : "")
-        guard lastIconState != state else { return }
-        lastIconState = state
-        item.button?.toolTip = "HomeTunnel · \(state)\nOption-click to toggle"
-        item.button?.setAccessibilityValue(model.title)
+        let state = [model.title, message, model.mayGoDirect ? "Traffic may go direct" : nil,
+                     model.awake ? "Keep Awake is on" : nil].compactMap { $0 }.joined(separator: " · ")
+        let tip = "HomeTunnel · \(state)\nOption-click to toggle"
+        guard item.button?.toolTip != tip else { return }
+        item.button?.toolTip = tip
+        item.button?.setAccessibilityValue(state)
     }
 
     @objc private func closeFrontWindow() {
@@ -357,6 +367,78 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
 #if DEBUG
 extension HomeTunnel {
+    private func checkAccessibility() async {
+        // SwiftUI and AppKit vend different element types. Walk the
+        // public accessibility selectors in this test process only.
+        func controls(_ element: AnyObject, depth: Int = 0) -> [String: [AnyObject]] {
+            guard depth < 16 else { return [:] }
+            var result = [String: [AnyObject]]()
+            let label = element.accessibilityLabel?() ?? nil
+            let title = element.accessibilityTitle?() ?? nil
+            if let name = [label, title].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                result[name] = [element]
+            }
+            for child in element.accessibilityChildren?() ?? [] {
+                result.merge(controls(child as AnyObject, depth: depth + 1), uniquingKeysWith: +)
+            }
+            return result
+        }
+
+        func verify(_ view: NSView, _ names: [String]) {
+            let tree = controls(view)
+            for name in names where tree[name]?.count != 1 {
+                print("Missing or duplicate accessibility control:", name)
+                exit(1)
+            }
+        }
+
+        func command(_ key: String, code: UInt16, window: NSWindow) {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code)
+            else { exit(1) }
+            NSApp.postEvent(event, atStart: false)
+        }
+
+        try? await Task.sleep(for: .milliseconds(450))
+        setPanelVisible(true)
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let panel = popover.contentViewController?.view, let window = panel.window else { exit(1) }
+        verify(panel, ["Route internet through home", "Copy public IP", "Keep Awake", "Settings…", "Quit"])
+        model.previewSmart()
+        try? await Task.sleep(for: .milliseconds(250))
+        verify(panel, ["Smart Routing", "TLS replies via home", "Keep Awake", "Settings…", "Quit"])
+        model.preview(active: false)
+        try? await Task.sleep(for: .milliseconds(250))
+        command(",", code: 43, window: window)
+        try? await Task.sleep(for: .milliseconds(650))
+        guard let settings, settings.isKeyWindow, let form = settings.contentView, !popover.isShown else {
+            print("Settings shortcut failed")
+            exit(1)
+        }
+        verify(form, ["Routing", "Provider", "Home device", "Launch at login", "Show public IP address",
+                      "Toggle home routing with Control Option H", "Connect on selected Wi-Fi networks",
+                      "Choose Networks…"])
+        guard let choose = controls(form)["Choose Networks…"]?.first,
+              choose.accessibilityPerformPress?() == true else { print("Choose Networks action failed"); exit(1) }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let sheet = settings.attachedSheet, let editor = sheet.contentView else { exit(1) }
+        verify(editor, ["Wi-Fi network name", "Add Current Network", "Cancel", "Save"])
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: sheet.windowNumber,
+                context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false, keyCode: 53) else { exit(1) }
+        NSApp.postEvent(escape, atStart: false)
+        try? await Task.sleep(for: .milliseconds(500))
+        guard settings.attachedSheet == nil else { print("Sheet Escape failed"); exit(1) }
+        print("Accessibility labels, Wi-Fi editor action and Escape passed")
+        command("w", code: 13, window: settings)
+        try? await Task.sleep(for: .milliseconds(450))
+        guard !settings.isVisible else { print("Close shortcut failed"); exit(1) }
+        print("Settings and Close shortcuts passed")
+        exit(0)
+    }
+
     private func checkSwitchLayout() {
         Task {
             model.preview(active: false)
@@ -412,6 +494,8 @@ extension HomeTunnel {
                 try? await Task.sleep(for: .milliseconds(350))
                 guard let frame = host.window?.frame, popover.isShown,
                       lastSymbol == (warning ? .warning : .disconnected),
+                      let value = button.accessibilityValue() as? String, value.contains(model.title),
+                      model.issue.map({ value.contains($0) }) ?? !warning,
                       frame.midX == initial.midX, frame.maxY == initial.maxY,
                       bar.convertToScreen(button.convert(button.bounds, to: nil)) == anchor else {
                     print("Warning shifted popover:", initial, host.window?.frame as Any)
@@ -563,8 +647,16 @@ extension HomeTunnel {
         model.previewSetup()
         try? await Task.sleep(for: .milliseconds(350))
         let setupFits = fitsSettings() && window.screen?.visibleFrame.contains(window.frame) == true
+        let compact = NSHostingView(rootView:
+            SettingsView(model: model, preferences: model.preferences, heightLimit: 360)
+                .environment(\.controlSize, .large)
+                .font(.system(size: 18))
+                .environment(\.dynamicTypeSize, .accessibility3))
+        let compactSize = compact.fittingSize
+        print("Constrained Settings size:", compactSize)
+        let compactFits = compactSize.height == 360 && compactSize.width == host.bounds.width
         settings?.close()
-        exit(passed && setupFits ? 0 : 1)
+        exit(passed && setupFits && compactFits ? 0 : 1)
     }
 }
 #endif

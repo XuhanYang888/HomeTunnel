@@ -9,13 +9,15 @@ Route your Mac's internet traffic through a home Mac with one menu bar switch. H
 
 ## Install
 
-HomeTunnel 1.3.0 adds [Smart Routing](#smart-routing). Full Tunnel remains the default and needs no SSH setup.
+Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routing) uses SSH for individual HTTPS connections.
 
 1. Install [Tailscale](https://tailscale.com/download/mac) on both Macs and sign in to the same tailnet. Keep the home Mac awake, advertise it as an [exit node](https://tailscale.com/docs/features/exit-nodes?tab=macos), and approve it in the Tailscale admin console.
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.3.2-macOS-arm64.zip.sha256` in that folder.
+The [HomeTunnel 1.3.3 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.3/HomeTunnel-1.3.3-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.3/HomeTunnel-1.3.3-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.3-macOS-arm64.zip.sha256` there.
+
+When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
 
 ## Using the app
 
@@ -23,9 +25,11 @@ In Full Tunnel, the outline means the selected provider is idle. A filled house 
 
 HomeTunnel remembers the only eligible device by its stable Tailscale ID. Disconnect an active exit before changing providers. HomeTunnel checks for a conflicting route before enabling an exit.
 
-An amber switch means the selected exit could not be verified. Check the provider or turn off the switch to return to direct routing.
+An amber switch means a change is in progress or the route is unverified. **Disconnect pending** means the provider has yet to confirm Off. Keep HomeTunnel open while it retries. If you change accounts or select another exit, check the original provider account yourself.
 
-In Full Tunnel, the device row measures round-trip time with a Tailscale ping or shows the NetBird peer latency while the menu is visible. Click the public IPv4 address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
+HomeTunnel has no kill switch. Traffic can go direct while connecting, switching providers or recovering. In Full Tunnel, the app warns if an IPv6 probe uses a different external interface from the verified IPv4 tunnel. A missing IPv6 route is inconclusive. These probes cannot verify every app, resolver or split route.
+
+In Full Tunnel, the device row measures round-trip time with a Tailscale ping or shows the NetBird peer latency while the menu is visible. Public IPv4 lookup defaults to off unless you saved an explicit preference. Enable **Show public IP address** in Settings and click the address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
 
 ## Smart Routing
 
@@ -44,11 +48,15 @@ Smart Routing uses a temporary HTTPS proxy on the laptop’s loopback interface.
 
 **How retries work.** After a direct DNS or TCP failure, the home Mac resolves the hostname and tries to connect. If the first connection takes longer than 800 ms, the other path can race it. A TCP connection can also close, reset or stall when the browser starts TLS. If that happens before a reply, HomeTunnel can retry the initial TLS ClientHello once on the other path. It holds back any following data, including TLS early data, until a path replies. It never retries a page request or form submission. The browser still checks the site’s certificate.
 
-**Connections via home** counts connections across all apps in this session where the home path returned a TLS ServerHello to the browser or app. A page can use several connections, and a reply at this stage doesn’t guarantee the page finished loading.
+**TLS replies via home** counts connections across all apps whose home path returned the beginning of a TLS ServerHello. A healthy SSH forward confirms access to the helper. The helper can still have DNS or internet problems. A page can use several connections, and a reply at this stage doesn’t guarantee the page finished loading.
 
 After a direct failure and a TLS reply through home, that exact hostname prefers home for 15 minutes. Slow connections alone don’t create a preference. The cache holds up to 512 names in memory and clears on network changes and disconnect.
 
-**Limits.** This mode works with apps honoring the macOS Secure Web Proxy and supports HTTPS CONNECT on port 443. Nonstandard CONNECT ports are rejected. Plain HTTP, apps that ignore the proxy and UDP traffic such as QUIC can stay direct. Local names and literal IP addresses never use the home relay. Direct DNS lookups may be visible on the current network. A site can see different source addresses for different parts of a page. HomeTunnel cannot read encrypted responses, recognize a block page or a 403, or switch paths after forwarding a server reply. Use Full Tunnel when a site needs one consistent home address.
+**Limits.** This mode works with apps honoring the macOS Secure Web Proxy and supports HTTPS CONNECT on port 443. Nonstandard CONNECT ports are rejected. Plain HTTP, apps that ignore the proxy and UDP traffic such as QUIC can stay direct. Literal IP addresses, single-label names, known local suffixes and domains found in macOS search or split-DNS settings stay direct. An internal hostname outside those lists can reach home DNS when the direct path fails or takes longer than 800 ms, even if the direct connection eventually wins. Direct DNS lookups may be visible on the current network. A site can see different source addresses for different parts of a page. HomeTunnel cannot read encrypted responses, recognize a block page or a 403, or switch paths after forwarding a server reply. Use Full Tunnel when a site needs one consistent home address.
+
+**Shared Macs.** Smart Routing checks the account that opened each local connection using the macOS `lsof` tool. It accepts only verified loopback clients running as the HomeTunnel user. It tests this check before changing Wi-Fi settings. The check needs no proxy password. Apps running under your account can still use the relay. Because the Wi-Fi proxy setting applies across accounts, turn off Smart Routing before switching users. Other accounts and some system services may otherwise lose HTTPS access.
+
+The helper restricts connections to public addresses on port 443. The proxy rejects unrecognized openings on the home path and closes idle streams after ten minutes.
 
 **Recovery.** Turning the switch off or quitting removes HomeTunnel’s proxy. A separate process watches for an unexpected exit, and launch retries unfinished cleanup. If macOS prevents recovery, check **System Settings → Wi-Fi → Details → Proxies → Secure Web Proxy (HTTPS)**. Disable a stale HomeTunnel entry pointing to `127.0.0.1` only after confirming it belongs to HomeTunnel.
 
@@ -68,9 +76,9 @@ HomeTunnel automatically checks DNS for both manual and backup NetBird connectio
 2. Turn on **Connect on selected Wi-Fi networks**. Allow HomeTunnel to use Location Services so macOS can provide the current Wi-Fi name. After an update, open HomeTunnel once if macOS needs to ask again. You can also click **Allow Access…** in Auto-Connect when permission is pending. If access was denied, open **System Settings → Privacy & Security → Location Services**.
 3. Use **Edit Networks…** to change the list. The minus button removes a name. **Cancel** discards edits. Turning off Auto-Connect keeps the list and leaves any current connection under manual control.
 
-The list starts empty and Auto-Connect starts off, including on upgrade. The old home network is never added automatically. Names stay on this Mac. Matching includes capitalization and spaces. Different networks with the same name trigger the same rule.
+On a new installation, the list starts empty and Auto-Connect starts off. The old home network is never added automatically. Names stay on this Mac. Matching includes capitalization and spaces. Different networks with the same name trigger the same rule.
 
-HomeTunnel waits for two matching readings, including after wake. Joining a listed network connects through home. Moving between listed networks keeps an existing connection. Joining an unlisted network or removing the current name ends only a connection that Auto-Connect started during this session, including an automatic NetBird backup. Removing the last name also turns off Auto-Connect.
+HomeTunnel waits for two matching readings, including after wake. Joining a listed network connects through home. Moving between listed networks keeps an existing connection. Joining an unlisted network or removing the current name ends only a connection that Auto-Connect started during this session, including an automatic NetBird backup. Removing the last name turns off Auto-Connect and releases a connection it started, even if the Wi-Fi name is unreadable. A failed automatic disconnect is retried while you remain on an unlisted network.
 
 - A manual disconnect lasts until you join another Wi-Fi network or restart HomeTunnel. Manual connections and exits already active at launch stay under your control.
 - Ethernet or an unreadable name leaves routing unchanged. Traffic may use the direct connection while a switch is pending. For Full Tunnel with NetBird as the primary provider, verify the exit by connecting manually once before using Auto-Connect.
@@ -78,7 +86,7 @@ HomeTunnel waits for two matching readings, including after wake. Joining a list
 
 ### Sleep and connection recovery
 
-HomeTunnel 1.3.2 checks your connection after wake and while the menu is closed. If a session started by HomeTunnel drops, the menu shows **Reconnecting…**. HomeTunnel retries after 2, 5, 10, 20 and then every 30 seconds while the session is still wanted. A restored network path can trigger an earlier check. Turn the switch off to cancel recovery.
+HomeTunnel checks your connection after wake and while the menu is closed. Clearing the exit in the provider on a steady, healthy connection leaves it off. During recovery after a network interruption, wake or provider outage, the menu shows **Reconnecting…**. HomeTunnel retries after 2, 5, 10, 20 and then every 30 seconds while the session is still wanted. A restored network path can trigger an earlier check. Turn the switch off to cancel recovery.
 
 Auto-Connect waits for a confirmed match with your saved networks, even when you rejoin the same Wi-Fi. Manual sessions can resume independently of the list. Smart Routing checks the SSH forward after a network change and periodically while connected. Full Tunnel checks the selected exit and the system route. The usual provider and backup checks still apply. Traffic can go direct during recovery.
 
@@ -95,14 +103,16 @@ Scripts/preview.sh
 
 Run the packaged app to use Launch at Login and Location Services. The default ad hoc signature changes with the executable. macOS may ask for Location Services access again after an update even if HomeTunnel appears enabled in System Settings. If you have an Apple signing identity, you can use the same identity across builds by setting `HOMETUNNEL_SIGN_IDENTITY` to its name or fingerprint when running `Scripts/build.sh`.
 
-The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` with Tailscale active for an interactive smoke check. Leave the popover in focus until Settings opens.
+For a Developer ID release, set both `HOMETUNNEL_SIGN_IDENTITY` and `HOMETUNNEL_NOTARY_PROFILE` before running `Scripts/release.sh`. The latter names a saved notarytool Keychain profile. This opts into hardened runtime, secure timestamping and submission to Apple. The script staples the ticket, repackages the app and checks the extracted download with stapler and Gatekeeper. Leave the profile unset for local builds.
 
-For an optional live routing test, begin with no exit node selected and a single approved home device. This briefly changes the system route, performs IP lookups, checks peer counters and restores direct routing. Verify the exit node in Tailscale if the test is interrupted.
+The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` for a simulated menu and Settings check. Add `--reduce-motion` to exercise immediate transitions. Leave the popover in focus until Settings opens. Run `.build/debug/HomeTunnel --check-accessibility` to check control labels, open the Wi-Fi editor and test the Settings, Escape and Close shortcuts without changing VoiceOver settings.
+
+For the optional live routing test, quit HomeTunnel, start with both exits off and use a separate network such as a phone hotspot. Set `HOME_TAILSCALE_IPV4` to the private Tailscale address of the single approved exit. Set `HOME_PUBLIC_IPV4` to the home Mac’s independently measured public IPv4 address. The check briefly selects the exit and contacts ipify. It requires the expected home address and increased peer counters, then checks that the direct address, routes and default DNS servers return. If interrupted, check Tailscale manually.
 
 ```sh
 swift build
 swiftc -parse-as-library -I .build/debug Scripts/RouteCheck.swift .build/debug/TunnelCore.o -o .build/route-check
-.build/route-check "$HOME_TAILSCALE_IPV4"
+.build/route-check "$HOME_TAILSCALE_IPV4" "$HOME_PUBLIC_IPV4"
 ```
 
 For an independent check, compare the home public address with the laptop’s address on a phone hotspot before and after connecting. With home routing enabled the address should match home. Keep the home Mac on its usual network.

@@ -28,7 +28,20 @@ public actor SmartRouting: SmartRoutingService {
     private var proxy: SmartProxy?
     private var relay: HomeRelay?
     private var nextProbe = ContinuousClock.now
-    private var restoring: Task<Void, Error>?
+    // Actors can reenter while an SSH or proxy operation is suspended.
+    // Keep lifecycle writes ordered for the entire asynchronous transaction.
+    private var changing = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private func acquire() async {
+        if !changing { changing = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func release() {
+        if waiters.isEmpty { changing = false }
+        else { waiters.removeFirst().resume() }
+    }
 
     public static func watchProxy(_ token: String) async {
         await WiFiProxy.watch(token)
@@ -45,11 +58,16 @@ public actor SmartRouting: SmartRoutingService {
     }
 
     public func recover() async throws {
-        if proxy == nil && settings.needsRestore { try await stop() }
+        await acquire()
+        defer { release() }
+        if proxy == nil && settings.needsRestore { try await restore() }
     }
 
     public func start(destination: SmartDestination, user: String) async throws {
-        try await stop()
+        await acquire()
+        defer { release() }
+        try Task.checkCancellation()
+        try await restore()
         try Task.checkCancellation()
         let link = HomeRelay()
         do {
@@ -67,17 +85,15 @@ public actor SmartRouting: SmartRoutingService {
             try Task.checkCancellation()
         } catch {
             if relay == nil { link.stop() }
-            try await stop()
+            try await Task { try await restore() }.value
             throw error
         }
     }
 
     public func stop() async throws {
-        if let restoring { return try await restoring.value }
-        let task = Task { try await restore() }
-        restoring = task
-        defer { restoring = nil }
-        try await task.value
+        await acquire()
+        defer { release() }
+        try await Task { try await restore() }.value
     }
 
     private func restore() async throws {
@@ -89,7 +105,7 @@ public actor SmartRouting: SmartRoutingService {
     }
 
     public func countIfHealthy() async -> Int? {
-        guard let proxy, let relay, relay.running, settings.isActive,
+        guard !changing, let proxy, let relay, relay.running, settings.isActive,
               await SystemRoute.matches(nil), proxy.status.listening else { return nil }
         // A sleeping Mac can retain a live SSH process with a dead forward.
         if ContinuousClock.now >= nextProbe {
@@ -97,6 +113,7 @@ public actor SmartRouting: SmartRoutingService {
             guard self.relay === relay, relay.running else { return nil }
             nextProbe = .now + .seconds(30)
         }
+        guard !changing, self.proxy === proxy, self.relay === relay else { return nil }
         return proxy.status.count
     }
 

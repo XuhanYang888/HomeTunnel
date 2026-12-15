@@ -1,18 +1,35 @@
 import Foundation
-import TunnelCore
+@testable import TunnelCore
 
-// Explicitly invoked integration check. Requires an idle connection and a single approved exit node.
+// Run from a debug build, with HomeTunnel closed and both providers idle.
+// Use an independently obtained public IPv4 address for the home connection.
 @main
 struct RouteCheck {
-    static func counters(_ id: String) throws -> (Int, Int) {
-        let process = Process()
-        let pipe = Pipe()
-        process.executableURL = Tailscale.app.appendingPathComponent("Contents/MacOS/Tailscale")
-        process.arguments = ["status", "--json"]
-        process.standardOutput = pipe
-        try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
+    struct Snapshot: Equatable {
+        let ipv4: String
+        let ipv6: String?
+        let resolvers: Set<String>
+
+        static func read() async throws -> Self {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/sbin/scutil")
+            process.arguments = ["--dns"]
+            let dns = try await CommandOutput.read(process, failure: "Could not read DNS.")
+            let servers = DefaultResolver.defaultServers(String(decoding: dns, as: UTF8.self))
+            guard !servers.isEmpty, let low = await SystemRoute.route("1.1.1.1"),
+                  await SystemRoute.route("208.67.222.222") == low else {
+                throw TunnelError.message("Inconclusive DNS or IPv4 route.")
+            }
+            let v6 = await SystemRoute.route("2606:4700:4700::1111")
+            return Snapshot(ipv4: low, ipv6: v6, resolvers: servers)
+        }
+    }
+
+    static func counters(_ id: String) async throws -> (Int, Int) {
+        let process = Tailscale.command(["status", "--json"])
+        guard let url = process.executableURL else { throw TunnelError.message("Missing Tailscale.") }
+        process.executableURL = try CommandOutput.checkedExecutable(url)
+        let data = try await CommandOutput.read(process, failure: "Could not read traffic counters.")
         let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         let peers = object?["Peer"] as? [String: [String: Any]]
         guard let peer = peers?.values.first(where: { $0["ID"] as? String == id }),
@@ -22,33 +39,72 @@ struct RouteCheck {
         return (rx, tx)
     }
 
-    static func main() async {
+    static func run() async throws {
+        let args = CommandLine.arguments
+        guard args.count == 3, validIP(args[1], family: AF_INET), validIP(args[2], family: AF_INET) else {
+            throw TunnelError.message("Expected the home Tailscale IPv4 and independent home public IPv4.")
+        }
         let client = Tailscale()
-        do {
-            let initial = try await client.status()
-            guard CommandLine.arguments.count == 2, initial.activeID == nil,
-                  let home = initial.home(savedID: nil), home.address == CommandLine.arguments[1], home.online else {
-                throw TunnelError.message("Expected an idle connection and the specified home device.")
-            }
-            let direct = try await Tailscale.publicIP()
-            print("Direct IP lookup succeeded. Home device ping:", await client.latency(to: home) ?? "unavailable")
+        let initial = try await client.status()
+        guard initial.activeID == nil, let profile = initial.profileID,
+              let home = initial.home(savedID: nil), home.address == args[1], home.online,
+              Routing.managedNetBirdExit == nil, await SystemRoute.matches(nil) else {
+            throw TunnelError.message("Start with direct routing and a single approved home device.")
+        }
+        if NetBird.executable != nil {
             do {
-                let enabled = try await client.set(true, id: home.id)
-                print("Exit node confirmed:", enabled.activeID == home.id)
-                try await Task.sleep(for: .seconds(1))
-                let before = try counters(home.id)
-                let routed = try await Tailscale.publicIP()
-                print("Routed IP lookup succeeded. Same address as direct:", direct == routed)
-                try await Task.sleep(for: .seconds(1))
-                let after = try counters(home.id)
-                print("Home device traffic delta (bytes): received", after.0 - before.0, "sent", after.1 - before.1)
-            } catch {
-                try await client.set(false, id: home.id)
-                throw error
+                guard try await NetBird().status().activeID == nil else {
+                    throw TunnelError.message("Disconnect NetBird’s exit first.")
+                }
+            } catch TunnelError.inactive {}
+        }
+        let original = try await Snapshot.read()
+        let direct = try await Tailscale.publicIP()
+        guard direct != args[2] else { throw TunnelError.message("Inconclusive. Use an independent network.") }
+
+        var failure: Error?
+        do {
+            let selected = try await client.set(true, id: home.id, matching: profile)
+            try await Task.sleep(for: .seconds(1))
+            let route = try await Snapshot.read()
+            guard selected.profileID == profile, selected.activeID == home.id,
+                  await Routing(peerID: nil).verified(selected),
+                  route.ipv4 != original.ipv4, route.ipv6 == nil || route.ipv6 == route.ipv4 else {
+                throw TunnelError.message("Unexpected exit or split IP routes.")
             }
-            let restored = try await client.set(false, id: home.id)
-            print("Original route restored:", restored.activeID == nil)
-        } catch {
+            print(route.ipv6 == nil ? "No IPv6 route confirmed." : "IPv6 probe follows the tunnel.")
+            print("Default DNS configured. Resolver set changed:", route.resolvers != original.resolvers)
+            let before = try await counters(home.id)
+            let routed = try await Tailscale.publicIP()
+            try await Task.sleep(for: .seconds(1))
+            let after = try await counters(home.id)
+            guard routed == args[2], after.0 > before.0, after.1 > before.1 else {
+                throw TunnelError.message("Home public IPv4 or peer traffic did not match.")
+            }
+        } catch TunnelError.beforeWrite(let reason) {
+            throw TunnelError.beforeWrite(reason)
+        } catch { failure = error }
+
+        // On every post-dispatch path, release only this profile and exit.
+        let restored = try await Routing(peerID: nil).disconnect(.tailscale, id: home.id, profile: profile)
+        guard restored.activeID == nil else { throw TunnelError.message("Exit still selected.") }
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(500))
+            if let snapshot = try? await Snapshot.read(), snapshot == original {
+                guard try await Tailscale.publicIP() == direct else {
+                    throw TunnelError.message("Direct public IP changed. Check the active network.")
+                }
+                if let failure { throw failure }
+                print("Verified home IPv4, peer traffic and restoration of routes, default DNS and direct IPv4.")
+                return
+            }
+        }
+        throw TunnelError.message("Route or DNS restoration could not be confirmed. Check network settings.")
+    }
+
+    static func main() async {
+        do { try await run() }
+        catch {
             print("Integration check failed:", error.localizedDescription)
             exit(1)
         }

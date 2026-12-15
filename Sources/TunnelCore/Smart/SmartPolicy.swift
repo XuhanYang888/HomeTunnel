@@ -1,5 +1,39 @@
 import Foundation
 import Darwin
+import SystemConfiguration
+
+/// Keep names in macOS search and split-DNS domains on the direct path.
+/// Missing resolver state disables fallback until the next network update.
+struct LocalDomains {
+    let suffixes: Set<String>?
+
+    init(_ names: [String]?) {
+        suffixes = names.map { Set($0.compactMap { name in
+            let suffix = name.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return suffix.isEmpty ? nil : suffix
+        }) }
+    }
+
+    static func current() -> Self {
+        let patterns = ["State:/Network/Service/.*/DNS", "Setup:/Network/Service/.*/DNS",
+                        "State:/Network/Global/DNS"]
+        guard let data = SCDynamicStoreCopyMultiple(nil, nil, patterns as CFArray)
+                as? [String: [String: Any]] else { return Self(nil) }
+        var names: [String] = []
+        for service in data.values {
+            for key in ["SupplementalMatchDomains", "SearchDomains"] {
+                names += service[key] as? [String] ?? []
+            }
+            if let name = service["DomainName"] as? String { names.append(name) }
+        }
+        return Self(names)
+    }
+
+    func permits(_ host: String) -> Bool {
+        guard let suffixes else { return false }
+        return !suffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+    }
+}
 
 struct WebTarget: Equatable {
     let host: String

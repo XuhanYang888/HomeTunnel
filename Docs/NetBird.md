@@ -11,15 +11,17 @@ HomeTunnel uses Tailscale by default. NetBird is optional and works as a manuall
 
 If HomeTunnel shows **On demand**, the peer is idle. When you request the exit, HomeTunnel sends two pings to the configured NetBird address, then confirms the peer identity and connection before switching routes. Opening the menu does not wake idle NetBird peers.
 
-The CLI exposes network IDs separately from peer identity. HomeTunnel saves both locally and checks that exactly one peer carries the selected IPv4 exit and that its key matches. It checks two IPv4 routes against the local tunnel address. These checks cannot verify IPv6 or establish that an external network permits the service.
+The CLI exposes network IDs separately from peer identity. HomeTunnel saves both locally and checks that exactly one peer carries the selected IPv4 exit and that its key matches. It checks two IPv4 routes against the local tunnel address. The app also warns about a separate IPv6 route. If the active gateway changes, multiple peers carry the exit, or no carrier is confirmed after a grace period, HomeTunnel attempts to release its own selection. Manually verify the home peer again before relying on backup. External selections remain under your control.
 
 ## Automatic DNS switching
 
 In the NetBird dashboard, assign an enabled [nameserver for all domains](https://docs.netbird.io/use-cases/remote-access/exit-nodes) to a group containing the laptop. Leave match domains empty. This assignment can affect the laptop even when its exit is off. HomeTunnel checks for it before connecting or releasing a Tailscale exit for backup.
 
+If HomeTunnel reports **NetBird DNS is unavailable**, an all-domain group is already assigned but NetBird reports it disabled or unhealthy. Check nameserver reachability from the laptop’s current network. A working SSH connection to the home Mac can support Smart Routing even when Full Tunnel cannot use the assigned DNS servers.
+
 After verifying the NetBird route, HomeTunnel checks the default macOS resolver. If Tailscale takes priority, HomeTunnel temporarily turns off [Use Tailscale DNS settings](https://tailscale.com/docs/features/client/manage-preferences) on the laptop. MagicDNS names may stop resolving during that time. HomeTunnel checks that macOS actually selected NetBird DNS before showing Connected. If the check fails during connection, HomeTunnel attempts to undo both changes. It leaves Wi-Fi settings and any existing Tailscale DNS opt-out alone.
 
-Disconnecting, losing the verified route or quitting restores the preference for the original Tailscale account. Quitting keeps the exit selected, so DNS may change while HomeTunnel is closed. On launch, HomeTunnel checks the saved exit again, resumes DNS management for a verified connection and retries pending restoration. If a different Tailscale account is active, return to the original account to finish recovery.
+Disconnecting, losing the verified route or quitting restores the preference for the original Tailscale account. Quitting keeps the exit selected, so DNS may change while HomeTunnel is closed. On launch, HomeTunnel checks the saved exit again, resumes DNS management for a verified connection and retries pending restoration. HomeTunnel checks the Tailscale account around each preference write. The CLI cannot lock an account across commands. Avoid switching accounts during a transition. If an account changes, inspect the DNS preference on each affected profile and return to the original account to finish recovery.
 
 The DNS check covers the default macOS resolver. Apps with their own encrypted DNS and domain-specific rules can use other resolvers.
 

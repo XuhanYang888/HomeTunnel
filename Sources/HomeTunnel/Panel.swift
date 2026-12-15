@@ -22,12 +22,16 @@ struct Panel: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            if let issue = model.issue {
+            if let issue = model.issue ?? model.automationWarning {
                 HStack(alignment: .firstTextBaseline, spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
                     Text(issue).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    if model.needsExitSetup {
+                    if model.proxyError != nil || model.disconnectPending {
+                        Button("Retry") { model.retry() }.disabled(model.busy)
+                    } else if model.issue == nil || model.gatewayAlert != nil {
+                        Button("Settings…", action: settings)
+                    } else if model.needsExitSetup {
                         Link("Set Up", destination: TunnelModel.netBirdPeers)
                     } else if model.failure != nil || model.otherNode || model.status?.nodes.isEmpty == true {
                         Button(model.provider.installed ? "Open" : "Install", action: model.openProvider)
@@ -69,19 +73,22 @@ struct Panel: View {
                 if model.mode == .smart {
                     HStack(spacing: 10) {
                         symbol("arrow.triangle.branch")
-                        Text("Connections via home")
+                        Text("TLS replies via home")
                         Spacer()
                         Text(model.active ? String(model.homeConnections) : "—")
                             .monospacedDigit().foregroundStyle(detail)
                     }
                     .padding(.trailing, 8).frame(minHeight: 38)
-                    .help("Counts connections that received a TLS handshake reply via home across all apps this session. A page can use several connections.")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("TLS replies via home")
+                    .accessibilityValue(model.active ? String(model.homeConnections) : "Inactive")
+                    .help("Counts initial TLS replies through home across all apps. A reply does not guarantee a page loaded.")
                 } else if model.showIP {
                     HStack(spacing: 10) {
                         symbol("globe")
                         Text("Public IP")
                         Spacer(minLength: 2)
-                        if model.interrupted {
+                        if model.interrupted || model.reconnecting || model.failure != nil || model.disconnectPending || model.otherNode {
                             Text("Unavailable").foregroundStyle(detail).padding(.trailing, 8)
                         } else if let ip = model.ip {
                             Button {
@@ -115,14 +122,16 @@ struct Panel: View {
                 }
                 HStack(spacing: 10) {
                     symbol(model.awake ? "cup.and.saucer.fill" : "cup.and.saucer")
-                    Text("Keep Awake")
+                    Text("Keep Awake").accessibilityHidden(true)
                     Spacer()
-                    Toggle("Keep Awake", isOn: Binding(get: { model.awake }, set: model.keepAwake))
+                    Toggle("Keep Awake", isOn: Binding(get: { model.awake }, set: { model.keepAwake($0) }))
                     .toggleStyle(.switch).labelsHidden().controlSize(.small)
                     .tint(.accentColor)
                     .background {
                         if model.awake { Capsule().fill(Color.accentColor).padding(1).allowsHitTesting(false) }
                     }
+                    .accessibilityLabel("Keep Awake")
+                    .accessibilityHint("Prevents idle sleep until switched off or HomeTunnel quits. The display can still sleep.")
                     .help("Prevent idle sleep until switched off or HomeTunnel quits. The display can still sleep.")
                 }
                 .padding(.trailing, 8).frame(minHeight: 38)
@@ -161,9 +170,9 @@ struct Panel: View {
     }
 
     private var header: some View {
-        let connected = model.active && !model.interrupted
+        let connected = model.active && !model.interrupted && !model.busy && !model.reconnecting && !model.disconnectPending
         let dark = connected || scheme == .dark
-        let switchColor: Color = model.interrupted ? .orange : .green
+        let switchColor: Color = connected ? .green : .orange
         let requested = model.reconnecting || (model.switching ?? model.active)
         let ink: Color = dark ? .white : Color(red: 0.06, green: 0.16, blue: 0.30)
         return ZStack(alignment: .top) {
@@ -171,14 +180,18 @@ struct Panel: View {
             Landscape(night: true)
                 .opacity(connected ? 1 : 0)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connected)
-            HStack {
+            HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("HomeTunnel").font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     HStack(spacing: 6) {
                         Text(model.title).font(.body.weight(.medium))
-                        if model.busy || model.reconnecting { ProgressView().controlSize(.mini).tint(ink) }
+                        if model.busy || model.reconnecting { ProgressView().controlSize(.mini).tint(ink).accessibilityHidden(true) }
+                    }
+                    if model.mayGoDirect {
+                        Text("Traffic may go direct").font(.caption)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(ink)
                 Spacer()
                 Toggle("Route internet through home", isOn: Binding(get: { requested }, set: { value in
@@ -193,13 +206,15 @@ struct Panel: View {
                             Capsule().fill(switchColor).padding(1).allowsHitTesting(false)
                         }
                     }
-                    .frame(minHeight: 30)
+                    .frame(height: 44)
                     .contentShape(Rectangle())
                     .disabled(!model.canToggle && model.switching != true)
                     .help(model.switching == true || model.reconnecting ? "Cancel connection" : (model.mode == .smart ?
                         "Toggle Smart Routing for HTTPS connections" : (model.active ? "Stop routing through home" : "Route internet through home")))
                     .accessibilityLabel(model.mode == .smart ? "Smart Routing" : "Route internet through home")
-                    .accessibilityValue(model.title)
+                    .accessibilityValue(model.mayGoDirect ? "\(model.title). Traffic may go direct." : model.title)
+                    .accessibilityHint(model.switching == true || model.reconnecting ? "Cancels the connection attempt." :
+                        (model.mode == .smart ? "Tries home when a direct HTTPS connection fails." : "Changes the internet route for this Mac."))
             }
             .padding(.horizontal, 16).padding(.top, 14)
         }

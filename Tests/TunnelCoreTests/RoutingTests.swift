@@ -10,21 +10,21 @@ actor FakeProvider: RoutingClient {
     var failure: TunnelError?
     var delay = false
     var failAfterWrite = false
-    let hasDefaultDNS: Bool
+    let defaultDNS: Status.DefaultDNS
 
     init(_ id: String, online: Bool = true, selected: String? = nil, error: TunnelError? = nil,
-         hasDefaultDNS: Bool = true) {
+         defaultDNS: Status.DefaultDNS = .ready) {
         self.id = id
         self.online = online
         active = selected
         failure = error
-        self.hasDefaultDNS = hasDefaultDNS
+        self.defaultDNS = defaultDNS
     }
 
     func status() throws -> Status {
         if let failure { throw failure }
         return Status(nodes: [Node(id: id, name: id, address: "100.96.0.2", online: online, available: true)],
-                      activeID: active, localAddress: "100.96.0.1", hasDefaultDNS: hasDefaultDNS)
+                      activeID: active, localAddress: "100.96.0.1", defaultDNS: defaultDNS)
     }
 
     func set(_ enabled: Bool, id: String) async throws -> Status {

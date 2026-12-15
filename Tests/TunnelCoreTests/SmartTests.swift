@@ -65,12 +65,13 @@ private final class ProxyFixture {
     init() { defaults = UserDefaults(suiteName: suite)! }
     deinit { defaults.removePersistentDomain(forName: suite) }
 
-    func make() -> WiFiProxy {
+    func make(onDisable: @escaping () async -> Void = {}) -> WiFiProxy {
         WiFiProxy(defaults: defaults, read: { [self] _ in
             ProxyState(id: "wifi-id", name: "Wi-Fi", config: config, primary: primary)
         }, effective: { [self] in config }, run: { [self] args in
             writes.append(args)
             if args[0] == "-setsecurewebproxystate" {
+                await onDisable()
                 if refuseDisable { throw TunnelError.message("Denied") }
                 config["HTTPSEnable"] = 0
             } else {
@@ -247,6 +248,7 @@ private actor FakeSmart: SmartRoutingService {
         let backup = FakeProvider("nb")
         let router = Routing(tailscale: primary, netBird: backup, check: { $0 == nil })
         let smart = FakeSmart()
+        defaults.set(["date": Date(), "manual": true, "node": "ts"] as [String: Any], forKey: "smartHandoff")
         let model = TunnelModel(defaults: defaults, smart: smart, resumeSmart: true, makeRouter: { _ in router })
         await model.refresh()
         #expect(!model.busy && !model.active)
@@ -256,6 +258,7 @@ private actor FakeSmart: SmartRoutingService {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(model.active == (mode == .smart))
+        #expect(defaults.object(forKey: "smartHandoff") == nil)
         if model.active { model.toggle() }
         for _ in 0..<150 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
         await model.refresh()
@@ -294,4 +297,53 @@ private actor FakeSmart: SmartRoutingService {
     #expect(model.active && !model.reconnecting)
     #expect(await ts.changes.isEmpty)
     try await model.stop()
+}
+
+@Test func reviewSupersededProxyLease() async throws {
+    let f = ProxyFixture()
+    let newer:[String:Any] = ["id":"wifi","port":59876,"token":"new"]
+    f.defaults.set(["id":"wifi","port":59875,"token":"old"] as [String:Any], forKey:"smartProxyLease")
+    f.config = ["HTTPSEnable":1,"HTTPSProxy":"127.0.0.1","HTTPSPort":59875]
+    let proxy = WiFiProxy(defaults:f.defaults,read:{ _ in
+        ProxyState(id:"wifi",name:"Wi-Fi",config:f.config,primary:true)
+    },effective:{ f.config },run:{ _ in
+        f.config = ["HTTPSEnable":1,"HTTPSProxy":"127.0.0.1","HTTPSPort":59876]
+        f.defaults.set(newer,forKey:"smartProxyLease")
+    })
+    try await proxy.restore()
+    let remaining = f.defaults.dictionary(forKey:"smartProxyLease")?["token"] as? String
+    #expect(remaining == "new")
+}
+
+@Test func watchdogWithOldTokenCannotTouchActiveSession() async throws {
+    let f = ProxyFixture()
+    let proxy = f.make()
+    try await proxy.enable(port: 55600)
+    try await proxy.restore(expectedToken: "old")
+    #expect(proxy.isActive && proxy.needsRestore)
+    #expect(f.writes.count == 1)
+    try await proxy.restore()
+    #expect(!proxy.needsRestore)
+}
+
+@Test func concurrentProxyRecoveryIsSerialized() async throws {
+    actor Counter {
+        var calls = 0
+        func record() async {
+            calls += 1
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+    }
+    let counter = Counter()
+    let f = ProxyFixture()
+    let suite = f.suite
+    let proxy = f.make { await counter.record() }
+    try await proxy.enable(port: 55601)
+    let service = SmartRouting(settings: proxy, makeProxy: { try SmartProxy(socket: $0) })
+    async let first: Void = service.recover()
+    async let second: Void = service.stop()
+    async let third: Void = service.recover()
+    _ = try await (first, second, third)
+    #expect(await counter.calls == 1)
+    #expect(UserDefaults(suiteName: suite)?.object(forKey: "smartProxyLease") == nil)
 }

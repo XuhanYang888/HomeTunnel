@@ -34,7 +34,20 @@ final class HomeRelay {
                        "exec /usr/bin/python3 -I -u -c '" + program + "' " + remote]
     }
 
-    func start(address: String, user: String, alias: String?) async throws {
+    struct Greeting {
+        private static let expected = Data("ready\n".utf8)
+        private var received = 0
+
+        mutating func receive(_ bytes: Data) throws -> Bool {
+            guard !bytes.isEmpty, Self.expected.dropFirst(received).starts(with: bytes) else {
+                throw TunnelError.message("The home Mac sent an unexpected relay response.")
+            }
+            received += bytes.count
+            return received == Self.expected.count
+        }
+    }
+
+    func start(address: String, user: String, alias: String?, isolation: isolated (any Actor)? = #isolation) async throws {
         let remote = "/tmp/ht-" + UUID().uuidString + "/relay"
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         process.arguments = try Self.arguments(address: address, user: user, alias: alias, local: socket, remote: remote)
@@ -47,11 +60,12 @@ final class HomeRelay {
             try process.run()
             let deadline = ContinuousClock.now + .seconds(10)
             var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            var greeting = Greeting()
             while process.isRunning && ContinuousClock.now < deadline {
                 try Task.checkCancellation()
                 if poll(&descriptor, 1, 0) > 0 {
-                    if output.fileHandleForReading.availableData == Data("ready\n".utf8) { return }
-                    break
+                    let bytes = output.fileHandleForReading.availableData
+                    if try greeting.receive(bytes) { return }
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
@@ -64,7 +78,7 @@ final class HomeRelay {
 
     // An SSH session can authenticate even when stream forwarding is denied.
     // Exercise both Unix sockets before changing any system proxy setting.
-    func verifyForward() async throws {
+    func verifyForward(isolation: isolated (any Actor)? = #isolation) async throws {
         let path = socket
         let ok = await Task.detached { () -> Bool in
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -129,6 +143,8 @@ async def copy(reader, writer):
     while True:
         data = await reader.read(65536)
         if not data:
+            if writer.can_write_eof():
+                writer.write_eof()
             return
         writer.write(data)
         await writer.drain()
@@ -149,7 +165,7 @@ async def serve(reader, writer):
         writer.write(b'+')
         await writer.drain()
         tasks = [asyncio.create_task(copy(reader, remote)), asyncio.create_task(copy(upstream, writer))]
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.gather(*tasks)
     except (ValueError, OSError, asyncio.TimeoutError):
         pass
     finally:

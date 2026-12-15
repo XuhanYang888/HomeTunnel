@@ -96,7 +96,7 @@ private func withListener(_ body: (TestSocket, String) async throws -> Void) asy
         // The first direct attempt fails. Subsequent attempts would succeed,
         // so we can observe the cache and the first request after a reset.
         var directAttempts = 0
-        let proxy = try SmartProxy(socket: path, stagger: 2) { _ in
+        let proxy = try SmartProxy(socket: path, stagger: 2, domainReader: { LocalDomains([]) }) { _ in
             directAttempts += 1
             return .unix(path: directAttempts == 1 ? path + ".absent" : path)
         }
@@ -144,7 +144,7 @@ private func withListener(_ body: (TestSocket, String) async throws -> Void) asy
 @Test(arguments: [false, true])
 func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
     try await withListener { server, path in
-        let proxy = try SmartProxy(socket: path) { _ in .unix(path: path) }
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in .unix(path: path) }
         let port = try await proxy.start()
         defer { proxy.stop() }
         let browser = try TestSocket()
@@ -178,7 +178,7 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
 
 @Test func failedHomeHandshakeDoesNotCountOrChangeHostPreference() async throws {
     try await withListener { server, path in
-        let proxy = try SmartProxy(socket: path) { _ in .unix(path: path) }
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in .unix(path: path) }
         let port = try await proxy.start()
         defer { proxy.stop() }
         let browser = try TestSocket()
@@ -209,7 +209,7 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
 
 @Test func tlsAlertGoesToBrowserWithoutRetry() async throws {
     try await withListener { server, path in
-        let proxy = try SmartProxy(socket: path) { _ in .unix(path: path) }
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in .unix(path: path) }
         let port = try await proxy.start()
         defer { proxy.stop() }
         let browser = try TestSocket()
@@ -233,7 +233,7 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
 @Test func cachedHomeFailureFallsBackToDirectAndClearsPreference() async throws {
     try await withListener { server, path in
         var initial = true
-        let proxy = try SmartProxy(socket: path) { _ in
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in
             defer { initial = false }
             return .unix(path: initial ? path + ".absent" : path)
         }
@@ -267,7 +267,7 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
 
 @Test func opaqueOpeningIsForwardedOnceWithoutGuessingTLS() async throws {
     try await withListener { server, path in
-        let proxy = try SmartProxy(socket: path) { _ in .unix(path: path) }
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in .unix(path: path) }
         let port = try await proxy.start()
         defer { proxy.stop() }
         let browser = try TestSocket()
@@ -279,6 +279,156 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
         shutdown(direct.fd, SHUT_RDWR)
         var byte: UInt8 = 0
         #expect(recv(browser.fd, &byte, 1, 0) == 0)
+        #expect(server.waitingForData())
+    }
+}
+
+@Test func managedDomainsNeverReachHome() async throws {
+    let domains = LocalDomains(["EXAMPLE.com.", ""])
+    #expect(!domains.permits("example.com"))
+    #expect(!domains.permits("media.example.com"))
+    #expect(domains.permits("otherexample.com"))
+    #expect(!LocalDomains(nil).permits("otherexample.com"))
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, stagger: 0.01, domainReader: { domains }) { _ in
+            .unix(path: path + ".missing")
+        }
+        let browser = try TestSocket()
+        let port = try await proxy.start()
+        defer { proxy.stop() }
+        try browser.connectToProxy(port)
+        try browser.write(connectRequest)
+        try browser.receive("HTTP/1.1 502 Bad Gateway")
+        #expect(server.waitingForData())
+    }
+}
+
+@Test func proxyDrainsResponseAfterClientHalfClose() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in .unix(path: path) }
+        let port = try await proxy.start()
+        defer { proxy.stop() }
+        let browser = try TestSocket()
+        try browser.connectToProxy(port)
+        try browser.write(connectRequest)
+        let upstream = try server.nextConnection()
+        try browser.receive(established)
+        try browser.write(clientHello)
+        try upstream.receive(clientHello)
+        try upstream.write(serverHello)
+        try browser.receive(serverHello)
+        try browser.write("request")
+        try upstream.receive("request")
+        shutdown(browser.fd, SHUT_WR)
+        var byte: UInt8 = 0
+        #expect(recv(upstream.fd, &byte, 1, 0) == 0)
+        try upstream.write("delayed reply")
+        shutdown(upstream.fd, SHUT_WR)
+        try browser.receive("delayed reply")
+    }
+}
+
+@Test func homeRelayRejectsOpaqueOpening() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, domainReader: { LocalDomains([]) }) { _ in
+            .unix(path: path + ".missing")
+        }
+        let port = try await proxy.start()
+        defer { proxy.stop() }
+        let browser = try TestSocket()
+        try browser.connectToProxy(port)
+        try browser.write(connectRequest)
+        let relay = try server.nextConnection()
+        try relay.receive("media.example.com\n")
+        try relay.write("+")
+        try browser.receive(established)
+        try browser.write("non-TLS bytes")
+        var byte: UInt8 = 0
+        #expect(recv(relay.fd, &byte, 1, 0) == 0)
+    }
+}
+
+@Test func idleSessionsReleaseTheirSlots() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, idleTimeout: 0.4, domainReader: { LocalDomains([]) }) { _ in
+            .unix(path: path)
+        }
+        let port = try await proxy.start()
+        defer { proxy.stop() }
+        let browser = try TestSocket()
+        try browser.connectToProxy(port)
+        try browser.write(connectRequest)
+        let direct = try server.nextConnection()
+        try browser.receive(established)
+        try browser.write("first")
+        try direct.receive("first")
+        for _ in 0..<4 {
+            try await Task.sleep(for: .milliseconds(130))
+            try browser.write("next")
+            try direct.receive("next")
+            #expect(proxy.sessionCount == 1)
+        }
+        for _ in 0..<30 where proxy.sessionCount != 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(proxy.sessionCount == 0)
+    }
+}
+
+@Test func ownerCheckUsesOnlyTheClientEndAndExactAccount() {
+    let rows = """
+    p10
+    u501
+    f4
+    n127.0.0.1:50124->127.0.0.1:50123
+    p11
+    u502
+    f3
+    n127.0.0.1:50123->127.0.0.1:50124
+    p12
+    f4
+    n127.0.0.1:50125->127.0.0.1:50124
+    p13
+    u501
+    f5
+    n127.0.0.1:50126->127.0.0.1:50124
+    f6
+    n127.0.0.1:50127->127.0.0.1:50128
+    f7
+    n127.0.0.2:50129->127.0.0.1:50124
+
+    """
+    func ports(_ user: uid_t, _ output: String) -> Set<UInt16> {
+        LoopbackOwner.clients(in: Data(output.utf8), listener: 50124, user: user)
+    }
+    #expect(ports(501, rows) == [50126])
+    #expect(ports(502, rows) == [50123])
+    #expect(ports(503, rows).isEmpty)
+    #expect(ports(501, String(rows.dropLast())).isEmpty)
+    #expect(ports(501, rows + "unknown format\n").isEmpty)
+}
+
+@Test func proxyAdmitsSeparateProcessOnSameAccount() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path)
+        defer { proxy.stop() }
+        let port = try await proxy.start()
+        let command = Process()
+        command.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        command.arguments = ["-q", "--noproxy", "*", "--max-time", "4", "-s", "-o", "/dev/null",
+                             "-w", "%{http_code}", "http://127.0.0.1:\(port)/"]
+        // A plain GET reaches the CONNECT parser and gets 403. Rejection
+        // before authentication instead closes the connection without a reply.
+        let response = try await CommandOutput.read(command, failure: "Separate client rejected")
+        #expect(response == Data("403".utf8))
+        #expect(server.waitingForData())
+    }
+}
+
+@Test func cannotPublishListenerWithWrongAccount() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, user: geteuid() &+ 1)
+        defer { proxy.stop() }
+        await #expect(throws: TunnelError.self) { try await proxy.start() }
+        #expect(!proxy.status.listening && proxy.sessionCount == 0)
         #expect(server.waitingForData())
     }
 }

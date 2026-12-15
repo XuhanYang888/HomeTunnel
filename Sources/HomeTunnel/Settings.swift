@@ -8,21 +8,34 @@ struct SettingsView: View {
     @SettingsState private var editingNetworks = false
     @ObservedObject var model: TunnelModel
     @ObservedObject var preferences: Preferences
+    var heightLimit: CGFloat? = nil
 
     @Environment(\.colorSchemeContrast) private var contrast
     private var detail: Color { .primary.opacity(contrast == .increased ? 1 : 0.78) }
 
     var body: some View {
+        let limit = heightLimit ?? max(240, (NSScreen.main?.visibleFrame.height ?? 900) - 60)
+        ViewThatFits(in: .vertical) {
+            contents
+            ScrollView { contents }.frame(height: limit)
+        }
+        .frame(width: 460)
+        .frame(maxHeight: limit)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var contents: some View {
         VStack(alignment: .leading, spacing: 16) {
             connection
             settingsGroup("General") {
-                Toggle(isOn: Binding(get: { preferences.login }, set: preferences.changeLogin)) {
+                Toggle(isOn: Binding(get: { preferences.login }, set: { preferences.changeLogin($0) })) {
                     Text("Launch at login").frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .accessibilityLabel("Launch at login")
                 .disabled(!Preferences.bundled)
                 .help(Preferences.bundled ? "Launch HomeTunnel when you log in" : "Open HomeTunnel.app to manage login items")
                 Divider()
-                Toggle(isOn: Binding(get: { preferences.shortcutEnabled }, set: preferences.changeShortcut)) {
+                Toggle(isOn: Binding(get: { preferences.shortcutEnabled }, set: { preferences.changeShortcut($0) })) {
                     HStack(spacing: 6) {
                         Text("Keyboard shortcut")
                         Text("⌃ ⌥ H").font(.body.weight(.medium)).foregroundStyle(detail)
@@ -35,18 +48,19 @@ struct SettingsView: View {
                     Toggle(isOn: $model.showIP) {
                         Text("Show public IP address").frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .accessibilityLabel("Show public IP address")
                 }
             } footer: {
                 VStack(alignment: .leading, spacing: 5) {
                     if let error = preferences.error { warning(error) }
-                    if model.mode == .full { note("HomeTunnel checks your IP via ipify.org while the menu is open.") }
+                    if model.mode == .full { note("When enabled, opening the menu checks your IP via ipify.org.") }
                 }
             }
             autoConnect
         }
         .toggleStyle(.switch)
         .padding(20)
-        .frame(width: 460)
+        .frame(maxWidth: .infinity)
         .fixedSize(horizontal: false, vertical: true)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             preferences.login = Preferences.launchEnabled
@@ -56,9 +70,10 @@ struct SettingsView: View {
     private var autoConnect: some View {
         let names = model.wifiSettings.networks.names
         return settingsGroup("Auto-Connect") {
-            Toggle(isOn: Binding(get: { model.automatic }, set: model.automate)) {
+            Toggle(isOn: Binding(get: { model.automatic }, set: { model.automate($0) })) {
                 Text("Connect on selected Wi-Fi networks").frame(maxWidth: .infinity, alignment: .leading)
             }
+            .accessibilityLabel("Connect on selected Wi-Fi networks")
             .disabled(names.isEmpty || model.busy)
             Divider()
             HStack {
@@ -98,28 +113,28 @@ struct SettingsView: View {
     private var connection: some View {
         settingsGroup("Connection") {
             HStack {
-                Text("Routing")
+                Text("Routing").accessibilityHidden(true)
                 Spacer()
-                Picker("Routing", selection: Binding(get: { model.mode }, set: model.chooseMode)) {
+                Picker("Routing", selection: Binding(get: { model.mode }, set: { model.chooseMode($0) })) {
                     ForEach(RoutingMode.allCases, id: \.self) { mode in
                         Text(mode.rawValue).tag(mode)
                     }
                 }
                 .labelsHidden().pickerStyle(.segmented).frame(width: 232)
-                .disabled(model.busy || model.active)
+                .disabled(model.configurationLocked)
                 .help(model.active ? "Disconnect to change routing" : "Route all traffic or retry individual HTTPS connections")
             }
             Divider()
             HStack {
-                Text("Provider")
+                Text("Provider").accessibilityHidden(true)
                 Spacer()
-                Picker("Provider", selection: Binding(get: { model.provider }, set: model.chooseProvider)) {
+                Picker("Provider", selection: Binding(get: { model.provider }, set: { model.chooseProvider($0) })) {
                     ForEach(Provider.allCases, id: \.self) { provider in
                         Text(provider.rawValue).tag(provider)
                     }
                 }
                 .labelsHidden().pickerStyle(.segmented).frame(width: 196)
-                .disabled(model.busy || model.active)
+                .disabled(model.configurationLocked)
                 Button(action: model.openProvider) {
                     Image(systemName: "arrow.up.forward.app").frame(width: 28, height: 28).contentShape(Rectangle())
                 }.buttonStyle(.borderless)
@@ -128,23 +143,23 @@ struct SettingsView: View {
             Divider()
             let label = model.provider == .tailscale ? "Home device" : "Exit network"
             HStack {
-                Text(label).fixedSize()
+                Text(label).accessibilityHidden(true).fixedSize()
                 Spacer()
-                Picker(label, selection: Binding(get: { model.homeID ?? "" }, set: model.select)) {
+                Picker(label, selection: Binding(get: { model.homeID ?? "" }, set: { model.select($0) })) {
                     if model.node == nil { Text("Choose an exit").tag(model.homeID ?? "") }
                     ForEach(model.status?.nodes ?? []) { node in
                         Text(node.name).tag(node.id)
                     }
                 }
                 .labelsHidden().frame(maxWidth: 240, alignment: .trailing).buttonStyle(.borderless)
-                .disabled(model.busy || model.active || model.status?.nodes.isEmpty != false)
+                .disabled(model.configurationLocked || model.status?.nodes.isEmpty != false)
             }
             if model.provider == .netBird, let peers = model.status?.peers, !peers.isEmpty {
                 Divider()
                 HStack {
-                    Text("Home peer")
+                    Text("Home peer").accessibilityHidden(true)
                     Spacer()
-                    Picker("Home peer", selection: Binding(get: { model.peerID ?? "" }, set: model.choosePeer)) {
+                    Picker("Home peer", selection: Binding(get: { model.peerID ?? "" }, set: { model.choosePeer($0) })) {
                         if !peers.contains(where: { $0.id == model.peerID }) {
                             Text("Choose a peer").tag(model.peerID ?? "")
                         }
@@ -153,7 +168,7 @@ struct SettingsView: View {
                         }
                     }
                     .labelsHidden().frame(maxWidth: 275, alignment: .trailing).buttonStyle(.borderless)
-                    .disabled(model.active || model.busy)
+                    .disabled(model.configurationLocked)
                 }
             } else if model.mode == .full, let address = model.node?.address {
                 Divider()
@@ -166,20 +181,21 @@ struct SettingsView: View {
             if model.mode == .smart {
                 Divider()
                 HStack {
-                    Text("Home Mac username").fixedSize()
+                    Text("Home Mac username").accessibilityHidden(true).fixedSize()
                     Spacer()
-                    TextField("Account name", text: Binding(get: { model.sshUser }, set: model.setSSHUser))
+                    TextField("Account name", text: Binding(get: { model.sshUser }, set: { model.setSSHUser($0) }))
                         .frame(width: 196).textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Home Mac SSH username")
                         .autocorrectionDisabled()
-                        .disabled(model.active || model.busy)
+                        .disabled(model.configurationLocked)
                 }
             }
             if model.provider == .tailscale && (model.backupReady || model.backupEnabled) {
                 Divider()
-                Toggle(isOn: Binding(get: { model.backupEnabled }, set: model.changeBackup)) {
+                Toggle(isOn: Binding(get: { model.backupEnabled }, set: { model.changeBackup($0) })) {
                     Text("Use NetBird if Tailscale is offline").frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .accessibilityLabel("Use NetBird if Tailscale is offline")
                 .disabled(model.busy)
             }
         } footer: {
@@ -240,7 +256,7 @@ struct SettingsView: View {
 
     private func warning(_ message: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).accessibilityHidden(true)
             note(message)
         }
     }
@@ -282,6 +298,7 @@ struct WiFiNetworksSheet: View {
             networkList
             HStack {
                 TextField("Network name", text: $name)
+                    .accessibilityLabel("Wi-Fi network name")
                     .textFieldStyle(.roundedBorder)
                     .autocorrectionDisabled()
                     .onChange(of: name) { captureError = nil }

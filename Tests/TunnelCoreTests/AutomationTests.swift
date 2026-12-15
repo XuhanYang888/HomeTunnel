@@ -315,3 +315,36 @@ private struct AutomationFixture {
     #expect(await f.spare.changes == [true])
     try await f.finish()
 }
+
+@Test @MainActor func reviewOffWhenStatusIsMissing() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    await f.primary.simulateLink(online: true, selected: "ts", error: .message("Status unavailable"))
+    await f.model.refresh()
+    try #require(f.model.reconnecting && f.model.canToggle)
+    f.model.toggle()
+    await f.primary.simulateLink(online: true, selected: "ts")
+    try await f.observe("Campus")
+    #expect(!f.model.active, "Off should be reconciled with the still-active owned exit")
+    try await f.finish()
+}
+
+@Test @MainActor func reviewExternalOffAfterOwnConnection() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    await f.primary.simulateLink(online:true, selected:nil)
+    await f.model.refresh()
+    try await Task.sleep(for:.milliseconds(2500))
+    #expect(await f.primary.changes == [true], "External deselection should be respected on a steady network")
+    try await f.finish()
+}
+
+@Test @MainActor func reviewRemovingAllWhileWifiUnreadable() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    f.wifi.access = .denied
+    f.model.chooseNetworks(WiFiNetworks())
+    try await f.observe(nil)
+    #expect(!f.model.active,"Empty list has no possible matching network")
+    try await f.finish()
+}

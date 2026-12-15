@@ -16,16 +16,21 @@ public struct Status: Equatable, Sendable {
     public let localAddress: String?
     public let peers: [NetBirdPeer]
     let localID: String?
-    let hasDefaultDNS: Bool
+    public var profileID: String? { localID ?? localAddress }
+    public enum Gateway: Sendable { case unknown, matched, missing, wrongPeer, multiple }
+    public let gateway: Gateway
+    enum DefaultDNS: Sendable { case missing, unavailable, ready }
+    let defaultDNS: DefaultDNS
 
     init(nodes: [Node], activeID: String?, localAddress: String?, peers: [NetBirdPeer] = [],
-         hasDefaultDNS: Bool = false) {
+         defaultDNS: DefaultDNS = .missing, localID: String? = nil, gateway: Gateway = .unknown) {
         self.nodes = nodes
         self.activeID = activeID
         self.localAddress = localAddress
         self.peers = peers
-        self.localID = nil
-        self.hasDefaultDNS = hasDefaultDNS
+        self.localID = localID
+        self.gateway = gateway
+        self.defaultDNS = defaultDNS
     }
 
     public init(data: Data) throws {
@@ -46,7 +51,8 @@ public struct Status: Equatable, Sendable {
             ?? status.TailscaleIPs?.first(where: { validIP($0, family: AF_INET) })
         self.peers = []
         localID = status.Self?.ID
-        hasDefaultDNS = false
+        gateway = .unknown
+        defaultDNS = .missing
         let peers = Array(status.Peer?.values ?? [:].values)
         activeID = status.ExitNodeStatus?.ID ?? peers.first(where: { $0.ExitNode == true })?.ID
         nodes = peers.compactMap { peer -> Node? in
@@ -108,10 +114,13 @@ public enum TunnelError: LocalizedError {
     case message(String)
     case inactive(String)
     case unconfirmed(String)
+    case beforeWrite(String)
+    case gatewayMismatch
     case dnsRestore
     public var errorDescription: String? {
         switch self {
-        case .message(let description), .inactive(let description), .unconfirmed(let description): return description
+        case .beforeWrite(let description), .message(let description), .inactive(let description), .unconfirmed(let description): return description
+        case .gatewayMismatch: return "NetBird couldn’t verify the home gateway. Check the exit before reconnecting."
         case .dnsRestore: return "Couldn’t restore DNS. Reconnect the original Tailscale account to retry."
         }
     }

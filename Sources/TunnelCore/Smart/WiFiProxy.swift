@@ -1,5 +1,6 @@
 import Foundation
 import SystemConfiguration
+import Darwin
 
 struct ProxyState {
     let id: String
@@ -85,7 +86,26 @@ final class WiFiProxy {
         self.run = run
     }
 
-    func enable(port: UInt16) async throws {
+    // The watchdog and GUI use separate processes. Hold a kernel lock across
+    // the read, networksetup calls and final record update. Never wait on an
+    // actor thread. A contended lock leaves the record for the next retry.
+    private func lockSettings() throws -> Int32 {
+        guard defaults === UserDefaults.standard else { return -1 }
+        let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                    appropriateFor: nil, create: true)
+            .appendingPathComponent("HomeTunnel", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = open(directory.appendingPathComponent("proxy.lock").path,
+                      O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0o600)
+        guard fd >= 0 else { throw Self.restoreError }
+        guard defaults.synchronize() else { close(fd); throw Self.restoreError }
+        return fd
+    }
+
+    func enable(port: UInt16, isolation: isolated (any Actor)? = #isolation) async throws {
+        let fd = try lockSettings()
+        defer { if fd >= 0 { close(fd) } }
         let state = try read(nil)
         guard !needsRestore, state.available(previous: previous[state.id]),
               let active = effective(), !ProxyState.conflict(active) else { throw Self.conflict }
@@ -104,6 +124,10 @@ final class WiFiProxy {
             watchdog = pipe
         }
         try Task.checkCancellation()
+        guard let latest = try? read(state.id), latest.id == state.id, latest.name == state.name,
+              latest.available(previous: previous[state.id]),
+              let current = effective(), !ProxyState.conflict(current),
+              defaults.dictionary(forKey: key)?["token"] as? String == token else { throw Self.conflict }
         try await run(["-setsecurewebproxy", state.name, "127.0.0.1", String(port), "off"])
         for _ in 0..<25 {
             if isActive { return }
@@ -119,14 +143,25 @@ final class WiFiProxy {
         return ProxyState.pointsToUs(state.config, port: port) && ProxyState.pointsToUs(active, port: port)
     }
 
-    func restore() async throws {
+    func restore(expectedToken: String? = nil, isolation: isolated (any Actor)? = #isolation) async throws {
+        guard needsRestore || expectedToken != nil else { return }
+        let fd = try lockSettings()
+        defer { if fd >= 0 { close(fd) } }
         guard let lease = defaults.dictionary(forKey: key) else { return }
         guard let id = lease["id"] as? String, let port = lease["port"] as? Int,
-              let state = try? read(id) else { throw Self.restoreError }
+              let token = lease["token"] as? String else { throw Self.restoreError }
+        if let expectedToken, token != expectedToken { return }
+        func ownsLease() -> Bool {
+            guard let value = defaults.dictionary(forKey: key) else { return false }
+            return value["id"] as? String == id && value["port"] as? Int == port && value["token"] as? String == token
+        }
+        guard let state = try? read(id), state.id == id else { throw Self.restoreError }
+        guard ownsLease() else { return }
         if ProxyState.pointsToUs(state.config, port: port) {
             do { try await run(["-setsecurewebproxystate", state.name, "off"]) }
             catch { throw Self.restoreError }
-            guard let after = try? read(id), !ProxyState.pointsToUs(after.config, port: port) else {
+            guard ownsLease() else { return }
+            guard let after = try? read(id), after.id == id, !ProxyState.pointsToUs(after.config, port: port) else {
                 throw Self.restoreError
             }
         }
@@ -134,16 +169,20 @@ final class WiFiProxy {
         // our own values. Older macOS versions may reject a blank server.
         var ports = previous
         ports[id] = nil
-        if let inactive = try? read(id), ProxyState.matches(inactive.config, port: port),
+        if let inactive = try? read(id), inactive.id == id, ownsLease(), ProxyState.matches(inactive.config, port: port),
            (inactive.config["HTTPSEnable"] as? NSNumber)?.boolValue != true {
             try? await run(["-setsecurewebproxy", inactive.name, "", "0", "off"])
-            guard let after = try? read(id) else { throw Self.restoreError }
+            guard ownsLease() else { return }
+            guard let after = try? read(id), after.id == id else { throw Self.restoreError }
             if ProxyState.matches(after.config, port: port) { ports[id] = port }
             if (after.config["HTTPSEnable"] as? NSNumber)?.boolValue == true,
                (after.config["HTTPSProxy"] as? String ?? "").isEmpty {
                 try await run(["-setsecurewebproxystate", after.name, "off"])
             }
         }
+        guard ownsLease() else { return }
+        guard let final = try? read(id), final.id == id,
+              !ProxyState.pointsToUs(final.config, port: port) else { throw Self.restoreError }
         defaults.set(ports, forKey: previousKey)
         defaults.removeObject(forKey: key)
         defaults.synchronize()
@@ -157,9 +196,7 @@ final class WiFiProxy {
         _ = FileHandle.standardInput.readDataToEndOfFile()
         let settings = WiFiProxy()
         for _ in 0..<3 {
-            settings.defaults.synchronize()
-            guard settings.defaults.dictionary(forKey: settings.key)?["token"] as? String == token else { return }
-            if (try? await settings.restore()) != nil { return }
+            if (try? await settings.restore(expectedToken: token)) != nil { return }
             try? await Task.sleep(for: .seconds(1))
         }
     }

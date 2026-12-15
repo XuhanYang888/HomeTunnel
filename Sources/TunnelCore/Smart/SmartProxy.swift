@@ -5,9 +5,16 @@ import Network
 final class SmartProxy: @unchecked Sendable {
     private let queue = DispatchQueue(label: "HomeTunnel.HTTPS")
     private let listener: NWListener
+    private let user: uid_t
+    private var probe: NWConnection?
+    private var awaitingOwner: [NWConnection] = []
+    private var checking: [NWConnection] = []
     private let relay: NWEndpoint
     private let direct: (String) -> NWEndpoint
     private let stagger: Double
+    private let idleTimeout: TimeInterval
+    private let domainReader: () -> LocalDomains
+    private var domains: LocalDomains
     private var sessions: [UUID: WebSession] = [:]
     private var cache = SmartCache()
     private var network = UUID()
@@ -15,8 +22,10 @@ final class SmartProxy: @unchecked Sendable {
     private var listening = false
     private var pending: CheckedContinuation<UInt16, Error>?
 
-    init(socket: String, stagger: Double = 0.8,
+    init(socket: String, user: uid_t = geteuid(), stagger: Double = 0.8, idleTimeout: TimeInterval = 600,
+         domainReader: @escaping () -> LocalDomains = LocalDomains.current,
          direct: @escaping (String) -> NWEndpoint = { .hostPort(host: NWEndpoint.Host($0), port: .https) }) throws {
+        self.user = user
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         parameters.acceptLocalOnly = true
@@ -24,6 +33,9 @@ final class SmartProxy: @unchecked Sendable {
         relay = .unix(path: socket)
         self.direct = direct
         self.stagger = stagger
+        self.idleTimeout = idleTimeout
+        self.domainReader = domainReader
+        domains = domainReader()
     }
 
     func start() async throws -> UInt16 {
@@ -35,16 +47,17 @@ final class SmartProxy: @unchecked Sendable {
                     switch state {
                     case .ready:
                         guard let port = self.listener.port else { self.close(); return }
-                        self.listening = true
-                        self.pending?.resume(returning: port.rawValue)
-                        self.pending = nil
+                        self.verifyOwnerCheck(port)
                     case .cancelled, .failed: self.close()
                     default: break
                     }
                 }
                 listener.newConnectionHandler = { [weak self] client in
-                    guard let self, self.listening, self.sessions.count < 256 else { client.cancel(); return }
-                    self.accept(client)
+                    guard let self, self.listening || self.probe != nil,
+                          self.sessions.count + self.awaitingOwner.count + self.checking.count < 256
+                    else { client.cancel(); return }
+                    self.awaitingOwner.append(client)
+                    self.checkOwners()
                 }
                 listener.start(queue: queue)
                 queue.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -54,10 +67,65 @@ final class SmartProxy: @unchecked Sendable {
         }
     }
 
+    // One bounded lookup at a time. Connections accepted during a lookup
+    // need their own fresh snapshot. Never block the forwarding queue.
+    private func checkOwners() {
+        guard checking.isEmpty, !awaitingOwner.isEmpty, let port = listener.port else { return }
+        checking = awaitingOwner
+        awaitingOwner.removeAll()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, user] in
+            let allowed = try? LoopbackOwner.clients(listener: port.rawValue, user: user)
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                for client in self.checking {
+                    if let source = LoopbackOwner.port(client.endpoint), allowed?.contains(source) == true {
+                        self.accept(client)
+                    } else {
+                        client.cancel()
+                    }
+                }
+                self.checking.removeAll()
+                self.checkOwners()
+            }
+        }
+    }
+
+    // Before publishing a system proxy, prove that the owner check works on
+    // this Mac. An invalid request exercises the listener without opening any
+    // upstream connection. The normal startup deadline also bounds this probe.
+    private func verifyOwnerCheck(_ port: NWEndpoint.Port) {
+        guard pending != nil, probe == nil else { return }
+        let parameters = NWParameters.tcp
+        parameters.preferNoProxies = true
+        let client = NWConnection(host: "127.0.0.1", port: port, using: parameters)
+        probe = client
+        client.start(queue: queue)
+        client.send(content: Data("GET / HTTP/1.0\r\n\r\n".utf8), completion: .idempotent)
+        let expected = Data("HTTP/1.1 403 ".utf8)
+        client.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) {
+            [weak self, weak client] bytes, _, _, _ in
+            guard let self, let client, self.probe === client else { return }
+            client.cancel()
+            self.probe = nil
+            guard bytes == expected else {
+                self.pending?.resume(throwing: TunnelError.message("Can’t verify local proxy users on this Mac. Try Full Tunnel."))
+                self.pending = nil
+                self.close()
+                return
+            }
+            self.listening = true
+            self.pending?.resume(returning: port.rawValue)
+            self.pending = nil
+        }
+    }
+
+    var sessionCount: Int { queue.sync { sessions.count } }
+
     var status: (listening: Bool, count: Int) { queue.sync { (listening, count) } }
 
     func clearCache() {
         queue.sync {
+            domains = domainReader()
             cache = SmartCache()
             network = UUID()
         }
@@ -66,6 +134,11 @@ final class SmartProxy: @unchecked Sendable {
 
     private func close() {
         listening = false
+        for client in awaitingOwner + checking { client.cancel() }
+        awaitingOwner.removeAll()
+        checking.removeAll()
+        probe?.cancel()
+        probe = nil
         pending?.resume(throwing: TunnelError.message("Couldn’t open the local HTTPS proxy."))
         pending = nil
         listener.stateUpdateHandler = nil
@@ -75,7 +148,9 @@ final class SmartProxy: @unchecked Sendable {
 
     private func accept(_ client: NWConnection) {
         let id = UUID()
-        let session = WebSession(client: client, relay: relay, direct: direct, stagger: stagger, queue: queue)
+        let session = WebSession(client: client, relay: relay, direct: direct, stagger: stagger, queue: queue,
+                                 idleTimeout: idleTimeout)
+        session.permitsHome = { [weak self] in self?.domains.permits($0) == true }
         sessions[id] = session
         session.prefersHome = { [weak self] in self?.cache.prefersHome($0) == true }
         let generation = network
@@ -109,12 +184,17 @@ private final class WebSession: @unchecked Sendable {
     private var committed = false
     private var closed = false
     private var rejecting = false
+    var permitsHome: ((String) -> Bool)?
+    private let idleTimeout: TimeInterval
+    private var lastActivity = DispatchTime.now()
+    private var completedDirections = 0
     var prefersHome: ((String) -> Bool)?
     var didReceiveServerHello: ((String, Bool, Bool) -> Void)?
     var didEnd: (() -> Void)?
 
     init(client: NWConnection, relay: NWEndpoint, direct: @escaping (String) -> NWEndpoint,
-         stagger: Double, queue: DispatchQueue) {
+         stagger: Double, queue: DispatchQueue, idleTimeout: TimeInterval) {
+        self.idleTimeout = idleTimeout
         self.client = client
         self.relay = relay
         self.direct = direct
@@ -180,7 +260,12 @@ private final class WebSession: @unchecked Sendable {
     private func attempt(home useHome: Bool) {
         guard choosing, let target, !(useHome ? homeFailed : directFailed) else { return }
         if useHome {
-            guard target.canTryHome, home == nil else { return }
+            guard home == nil else { return }
+            guard target.canTryHome, permitsHome?(target.host) == true else {
+                if directFailed { reject("502 Bad Gateway") }
+                else { self.attempt(home: false) }
+                return
+            }
         } else if local != nil { return }
         let params = NWParameters.tcp
         params.preferNoProxies = true
@@ -205,6 +290,7 @@ private final class WebSession: @unchecked Sendable {
     }
 
     private func requestHome(_ connection: NWConnection, _ host: String) {
+        guard permitsHome?(host) == true else { failed(home: true); return }
         connection.send(content: Data((host + "\n").utf8), completion: .contentProcessed { [weak self, weak connection] error in
             guard let self, let connection, self.home === connection else { return }
             if error != nil { self.failed(home: true) }
@@ -260,7 +346,9 @@ private final class WebSession: @unchecked Sendable {
                 self.readOpening(winner)
             }
         case .passthrough:
-            // Unknown protocols and ambiguous message boundaries get one path.
+            // The home relay only accepts recognizable TLS openings.
+            // Preserve opaque direct traffic without retrying or replaying it.
+            guard winner !== home else { end(); return }
             commit(winner)
         case .clientHello(let length):
             hello = Data(buffer.prefix(length))
@@ -303,6 +391,8 @@ private final class WebSession: @unchecked Sendable {
 
     private func commit(_ winner: NWConnection) {
         committed = true
+        lastActivity = .now()
+        checkIdle()
         pipe(winner, client)
         if buffer.isEmpty { pipe(client, winner) }
         else {
@@ -315,14 +405,39 @@ private final class WebSession: @unchecked Sendable {
         }
     }
 
+    private func checkIdle() {
+        let deadline = lastActivity + idleTimeout
+        queue.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, !self.closed else { return }
+            if self.lastActivity + self.idleTimeout <= .now() { self.end() }
+            else { self.checkIdle() }
+        }
+    }
+
+    private func finishSending(to destination: NWConnection) {
+        // Preserve the reverse direction until it has drained as well.
+        destination.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                         completion: .contentProcessed { [weak self] error in
+            guard let self, !self.closed else { return }
+            self.completedDirections += 1
+            if error != nil || self.completedDirections == 2 { self.end() }
+        })
+    }
+
     private func pipe(_ from: NWConnection, _ to: NWConnection) {
         guard !closed else { return }
         from.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, done, error in
             guard let self, !self.closed else { return }
-            guard let data, !data.isEmpty, error == nil else { self.end(); return }
+            guard error == nil else { self.end(); return }
+            guard let data, !data.isEmpty else {
+                if done { self.finishSending(to: to) } else { self.end() }
+                return
+            }
+            self.lastActivity = .now()
             to.send(content: data, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                if done || error != nil { self.end() }
+                guard let self, !self.closed else { return }
+                if error != nil { self.end() }
+                else if done { self.finishSending(to: to) }
                 else { self.pipe(from, to) }
             })
         }

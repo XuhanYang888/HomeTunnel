@@ -128,7 +128,7 @@ final class Preferences: ObservableObject {
 
     func changeShortcut(_ enabled: Bool) {
         shortcutEnabled = shortcut.enable(enabled)
-        UserDefaults.standard.set(shortcutEnabled, forKey: "shortcut")
+        UserDefaults.standard.set(enabled, forKey: "shortcut")
         error = enabled && !shortcutEnabled ? "Control–Option–H is already in use." : nil
     }
 

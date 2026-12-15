@@ -15,14 +15,27 @@ private struct Overview: Decodable {
     let daemonStatus: String
     let lazyConnectionEnabled: Bool?
     let netbirdIp: String?
+    let publicKey: String?
     let dnsServers: [Nameservers]?
     struct Nameservers: Decodable {
-        let enabled: Bool?
-        let servers, domains: [String]?
-        let error: String?
+        let availability: Status.DefaultDNS
 
-        var handlesAllDomains: Bool {
-            enabled == true && servers?.isEmpty == false && domains?.isEmpty != false && error?.isEmpty != false
+        private enum Keys: String, CodingKey { case enabled, servers, domains, error }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: Keys.self)
+            let enabled = try fields.decodeIfPresent(Bool.self, forKey: .enabled)
+            let servers = try fields.decodeIfPresent([String].self, forKey: .servers)
+            let domains = try fields.decodeIfPresent([String].self, forKey: .domains)
+            let error = try fields.decodeIfPresent(String.self, forKey: .error)
+            // NetBird emits null or [] for all domains. An unknown schema
+            // that omits the field supplies no evidence of a global resolver.
+            guard servers?.contains(where: { !$0.isEmpty }) == true,
+                  fields.contains(.domains), domains?.isEmpty != false else {
+                availability = .missing
+                return
+            }
+            availability = enabled == true && error?.isEmpty != false ? .ready : .unavailable
         }
     }
     let peers: Peers?
@@ -99,7 +112,7 @@ public struct NetBird: RoutingClient {
         self.init(peerID: peerID, wake: { try await Self.ping($0) }) { args in
             guard let url = Self.executable else { throw TunnelError.message("Install NetBird on this Mac to continue.") }
             let process = Process()
-            process.executableURL = url
+            process.executableURL = try CommandOutput.checkedExecutable(url)
             process.arguments = args
             return try await CommandOutput.read(process, failure: args.count > 2
                 ? "NetBird couldn’t change that exit. Check network selection permissions."
@@ -150,13 +163,22 @@ public struct NetBird: RoutingClient {
         // gateway once selected. Never infer an unselected gateway by name.
         let peer = peerID.map { id in peers.first { $0.id == id } } ?? (peers.count == 1 ? peers.first : nil)
         let carriers = peers.filter(\.carriesExit)
+        let gateway: Status.Gateway
+        if active == nil { gateway = .unknown }
+        else if carriers.isEmpty { gateway = .missing }
+        else if carriers.count > 1 { gateway = .multiple }
+        else { gateway = carriers.first?.id == peer?.id ? .matched : .wrongPeer }
         let nodes = exits.map { route in
-            let matches = !route.selected || (carriers.count == 1 && carriers.first?.id == peer?.id)
+            let matches = !route.selected || gateway == .matched
             return Node(id: route.id, name: route.id, address: peer?.address,
                         online: peer?.online == true && matches, available: true)
         }
+        let groups = info.dnsServers?.map(\.availability) ?? []
+        let dns: Status.DefaultDNS = groups.contains(.ready) ? .ready :
+            (groups.contains(.unavailable) ? .unavailable : .missing)
         return Status(nodes: nodes, activeID: active, localAddress: local, peers: peers,
-                      hasDefaultDNS: info.dnsServers?.contains(where: \.handlesAllDomains) == true)
+                      defaultDNS: dns,
+                      localID: info.publicKey, gateway: gateway)
     }
 
     private static func ping(_ address: String) async throws {
@@ -190,13 +212,27 @@ public struct NetBird: RoutingClient {
     }
 
     public func set(_ enabled: Bool, id: String) async throws -> Status {
-        let before = try await status()
+        try await mutate(enabled, id: id, before: status())
+    }
+
+    public func set(_ enabled: Bool, id: String, matching profile: String?) async throws -> Status {
+        let before = try await preflight(enabled, id: id, profile: profile)
+        return try await mutate(enabled, id: id, before: before)
+    }
+
+    private func mutate(_ enabled: Bool, id: String, before: Status) async throws -> Status {
         guard before.activeID == nil || before.activeID == id else {
             throw TunnelError.message("Another NetBird exit is in use.")
         }
         if enabled == (before.activeID == id) { return before }
         guard let target = before.home(savedID: id), !enabled || target.online else {
             throw TunnelError.message("Check the NetBird exit and home peer in Settings.")
+        }
+        // A resolver can drop out between route preparation and the final
+        // provider status read. Never block deselection on DNS health.
+        if enabled {
+            do { try NetBirdDNS.requireDefault(before) }
+            catch { throw TunnelError.beforeWrite(error.localizedDescription) }
         }
         try Task.checkCancellation()
         // Selection replaces every route by default. Always append one ID.
@@ -205,8 +241,12 @@ public struct NetBird: RoutingClient {
         let deadline = ContinuousClock.now + .seconds(5)
         repeat {
             try Task.checkCancellation()
-            if let result = try? await status(), result.activeID == (enabled ? id : nil),
-               !enabled || result.home(savedID: id)?.online == true { return result }
+            if let result = try? await status(), result.activeID == (enabled ? id : nil) {
+                if enabled && (result.gateway == .multiple || result.gateway == .wrongPeer) {
+                    throw TunnelError.gatewayMismatch
+                }
+                if !enabled || result.home(savedID: id)?.online == true { return result }
+            }
             try await Task.sleep(for: .milliseconds(220))
         } while ContinuousClock.now < deadline
         throw TunnelError.unconfirmed("NetBird couldn’t confirm the selected home peer. Check the exit in NetBird.")

@@ -34,12 +34,20 @@ private func report(active: Bool, extraPeer: Bool = false) -> Data {
     """.utf8)
 }
 
+private func dnsReport(active: Bool, groups: String) -> Data {
+    let json = String(decoding: report(active: active), as: UTF8.self)
+        .replacingOccurrences(of: #""peers":"#, with: "\"dnsServers\":[\(groups)],\"peers\":")
+    return Data(json.utf8)
+}
+
 @Test func netBirdChangesOnlyOneExit() async throws {
     actor CLI {
         var on = false
         var changes: [[String]] = []
         func run(_ args: [String]) -> Data {
-            if args == ["status", "--json"] { return report(active: on) }
+            if args == ["status", "--json"] {
+                return dnsReport(active: on, groups: #"{"servers":["1.1.1.1:53"],"domains":[],"enabled":true}"#)
+            }
             if args == ["networks", "ls"] { return networks(selected: on) }
             changes.append(args)
             on = args[1] == "select"
@@ -66,22 +74,24 @@ private func report(active: Bool, extraPeer: Bool = false) -> Data {
 }
 
 @Test func requiresEnabledAllDomainNetBirdNameserver() async throws {
-    for (rule, expected) in [
-        (#"{"servers":["1.1.1.1:53"],"domains":null,"enabled":true,"error":""}"#, true),
-        (#"{"servers":["1.1.1.1:53"],"domains":[],"enabled":true}"#, true),
-        (#"{"servers":["1.1.1.1:53"],"domains":["example.org"],"enabled":true}"#, false),
-        (#"{"servers":["1.1.1.1:53"],"enabled":false}"#, false),
-        (#"{"servers":["1.1.1.1:53"],"enabled":true,"error":"timeout"}"#, false),
-        (#"{"servers":[],"enabled":true}"#, false)
+    for (rule, expected): (String, Status.DefaultDNS) in [
+        (#"{"servers":["1.1.1.1:53"],"domains":null,"enabled":true,"error":""}"#, .ready),
+        (#"{"servers":["1.1.1.1:53"],"domains":[],"enabled":true}"#, .ready),
+        (#"{"servers":["1.1.1.1:53"],"domains":["example.org"],"enabled":true}"#, .missing),
+        (#"{"servers":["1.1.1.1:53"],"enabled":false}"#, .missing),
+        (#"{"servers":["1.1.1.1:53"],"enabled":true,"error":"timeout"}"#, .missing),
+        (#"{"servers":["1.1.1.1:53"],"enabled":true}"#, .missing),
+        (#"{"servers":[],"enabled":true}"#, .missing),
+        (#"{"servers":["1.1.1.1:53"],"domains":[],"enabled":false,"error":""}"#, .unavailable),
+        (#"{"servers":["1.1.1.1:53"],"domains":null,"enabled":true,"error":"timeout"}"#, .unavailable),
+        (#"{"servers":["1.1.1.1:53"],"domains":[],"enabled":false},{"servers":["9.9.9.9:53"],"domains":[],"enabled":true}"#, .ready)
     ] {
         let cli = NetBird { args in
             if args.first == "networks" { return networks() }
-            let json = String(decoding: report(active: false), as: UTF8.self)
-                .replacingOccurrences(of: #""peers":"#, with: "\"dnsServers\":[\(rule)],\"peers\":")
-            return Data(json.utf8)
+            return dnsReport(active: false, groups: rule)
         }
         let state = try await cli.status()
-        #expect(state.hasDefaultDNS == expected)
+        #expect(state.defaultDNS == expected)
     }
 }
 
@@ -180,4 +190,54 @@ private func report(active: Bool, extraPeer: Bool = false) -> Data {
     #expect(state.nodes.isEmpty)
     #expect(state.activeID == nil)
     await #expect(throws: TunnelError.self) { try await client.set(true, id: "missing") }
+}
+
+@Test func reviewCarrierMismatchRepresentation() async throws {
+    let cli = NetBird(peerID:"sample-key") { args in
+        if args.first == "networks" { return networks(selected:true) }
+        let json = String(decoding:report(active:false,extraPeer:true),as:UTF8.self)
+           .replacingOccurrences(of:#""networks":null"#,with:#""networks":["0.0.0.0/0"]"#)
+        return Data(json.utf8)
+    }
+    let status = try await cli.status()
+    let exit = try #require(status.home(savedID:"Home Mini"))
+    #expect(exit.available && !exit.online && status.activeID == exit.id)
+    #expect(status.gateway == .multiple)
+}
+
+@Test func lostDNSAtFinalPreflightPreventsSelectionButAllowsDisconnect() async throws {
+    actor CLI {
+        var selected = false
+        var changes = [String]()
+        var reads = 0
+        func externallySelect() { selected = true }
+        func run(_ args: [String]) -> Data {
+            switch args {
+            case ["status", "--json"]:
+                reads += 1
+                return dnsReport(active: selected, groups:
+                    #"{"servers":["1.1.1.1:53"],"domains":[],"enabled":\#(reads == 1)}"#)
+            case ["networks", "ls"]: return networks(selected: selected)
+            default:
+                changes.append(args[1])
+                selected = args[1] == "select"
+                return Data()
+            }
+        }
+    }
+    let cli = CLI()
+    let client = NetBird(peerID: "sample-key") { await cli.run($0) }
+    let first = try await client.prepare(id: "Home Mini")
+    #expect(first.defaultDNS == .ready)
+    do {
+        _ = try await client.set(true, id: "Home Mini", matching: first.profileID)
+        Issue.record("Lost DNS must prevent selection")
+    } catch TunnelError.beforeWrite(let reason) {
+        #expect(reason.contains("DNS is unavailable"))
+    }
+    #expect(await cli.changes.isEmpty)
+    await cli.externallySelect()
+    let off = try await client.set(false, id: "Home Mini", matching: first.profileID)
+    #expect(off.activeID == nil)
+    #expect(await cli.changes == ["deselect"])
 }

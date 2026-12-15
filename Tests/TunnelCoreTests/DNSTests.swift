@@ -188,7 +188,7 @@ private final class Fixture {
     #expect(await f.nb.active == nil)
     #expect(await f.client.writes.isEmpty)
     let primary = FakeProvider("ts", online: false, selected: "ts")
-    let spare = FakeProvider("nb", hasDefaultDNS: false)
+    let spare = FakeProvider("nb", defaultDNS: .missing)
     let r = Routing(tailscale: primary, netBird: spare, dns: NetBirdDNS(suite: f.suite), check: { _ in true })
     await #expect(throws: TunnelError.self) {
         try await r.connect(.tailscale, id: "ts", backupID: "nb", replacingOwned: true)
@@ -215,4 +215,93 @@ private final class Fixture {
         #expect(await f.client.writes == [false, true])
         #expect(await f.nb.changes == [true, false])
     }
+}
+
+@Test func reviewDNSProfileHandoffMidOperation() async throws {
+    actor State {
+        var profile = "A"
+        var accepts = true
+        var writes:[String] = []
+        func run(_ args:[String]) async throws -> Data {
+            switch args {
+            case ["status", "--json"]:
+                let reply = Data(#"{"BackendState":"Running","Self":{"ID":"\#(profile)"}}"#.utf8)
+                profile = "B"
+                return reply
+            case ["dns", "status", "--json"]:
+                return Data(#"{"TailscaleDNS":\#(accepts)}"#.utf8)
+            case ["set", "--accept-dns=false"], ["set", "--accept-dns=true"]:
+                writes.append(profile)
+                accepts = args.last!.hasSuffix("true")
+                return Data()
+            default: throw TunnelError.message("Unknown command")
+            }
+        }
+    }
+    let state = State()
+    let f = Fixture()
+    let cli = Tailscale { try await state.run($0) }
+    let dns = NetBirdDNS(suite:f.suite, tailscale:cli, resolver:{await state.accepts ? .tailscale : .netBird})
+    let r = Routing(tailscale:f.ts,netBird:f.nb,dns:dns,check:{_ in true})
+    _ = try? await r.connect(.netBird,id:"nb")
+    _ = try? await r.disconnect(.netBird,id:"nb")
+    let observed = await state.writes
+    let restored = await state.accepts
+    #expect(observed.isEmpty && restored)
+}
+
+@Test func changingNetBirdAccountWithSameExitNameEndsDNSOverride() async throws {
+    let f = Fixture()
+    let router = f.routing()
+    let status = try await router.connect(.netBird, id: "nb").status
+    let other = Status(nodes: status.nodes, activeID: "nb", localAddress: "100.99.0.1", defaultDNS: .ready)
+    await #expect(throws: TunnelError.self) {
+        try await f.routing().refreshDNS(.netBird, status: other, verified: true)
+    }
+    try await f.routing().refreshDNS(.netBird, status: other, verified: true)
+    #expect(await f.client.writes == [false, true])
+}
+
+@Test func concurrentDNSOptOutIsPreserved() async throws {
+    actor Account {
+        var reads = 0
+        var writes = 0
+        func run(_ args: [String]) throws -> Data {
+            switch args {
+            case ["status", "--json"]:
+                return Data(#"{"BackendState":"Running","Self":{"ID":"A"}}"#.utf8)
+            case ["dns", "status", "--json"]:
+                reads += 1
+                return Data((reads == 1 ? #"{"TailscaleDNS":true}"# : #"{"TailscaleDNS":false}"#).utf8)
+            default:
+                writes += 1
+                return Data()
+            }
+        }
+    }
+    let account = Account()
+    let fixture = Fixture()
+    let dns = NetBirdDNS(suite: fixture.suite, tailscale: Tailscale { try await account.run($0) },
+                         resolver: { .tailscale })
+    let router = Routing(tailscale: fixture.ts, netBird: fixture.nb, dns: dns, check: { _ in true })
+    await #expect(throws: TunnelError.self) { try await router.connect(.netBird, id: "nb") }
+    #expect(await account.writes == 0)
+    #expect(await fixture.nb.active == nil)
+}
+
+@Test func unavailableDNSLeavesThePrimaryAndPreferencesAlone() async throws {
+    let f = Fixture(DNSClient())
+    let primary = FakeProvider("ts", online: false, selected: "ts")
+    let backup = FakeProvider("nb", defaultDNS: .unavailable)
+    let routing = Routing(tailscale: primary, netBird: backup, dns: NetBirdDNS(suite: f.suite), check: { _ in true })
+    do {
+        _ = try await routing.connect(.tailscale, id: "ts", backupID: "nb", replacingOwned: true)
+        Issue.record("Unavailable DNS should block handoff")
+    } catch {
+        #expect(error.localizedDescription.contains("DNS is unavailable"))
+    }
+    #expect(await primary.changes.isEmpty)
+    #expect(await backup.changes.isEmpty)
+    #expect(await primary.active == "ts")
+    #expect(await f.client.writes.isEmpty)
 }

@@ -23,6 +23,14 @@ enum DefaultResolver: Equatable {
     }
 
     static func identify(_ output: String, netBird: Set<String>) -> Self {
+        let servers = defaultServers(output)
+        guard !servers.isEmpty, !netBird.isEmpty else { return .other }
+        if servers.isSubset(of: netBird) { return .netBird }
+        if servers.isSubset(of: ["100.100.100.100", "fd7a:115c:a1e0::53"]) { return .tailscale }
+        return .other
+    }
+
+    static func defaultServers(_ output: String) -> Set<String> {
         for block in output.components(separatedBy: "\n\n") {
             if block.hasPrefix("DNS configuration (for ") { break }
             guard block.hasPrefix("resolver #") else { continue }
@@ -32,12 +40,9 @@ enum DefaultResolver: Equatable {
                 guard line.count == 3, line[0].hasPrefix("nameserver["), line[1] == ":" else { return nil }
                 return String(line[2])
             })
-            guard !servers.isEmpty, !netBird.isEmpty else { return .other }
-            if servers.isSubset(of: netBird) { return .netBird }
-            if servers.isSubset(of: ["100.100.100.100", "fd7a:115c:a1e0::53"]) { return .tailscale }
-            return .other
+            return servers
         }
-        return .other
+        return []
     }
 }
 
@@ -46,6 +51,7 @@ enum DefaultResolver: Equatable {
 actor NetBirdDNS {
     static let shared = NetBirdDNS()
     static let exitKey = "managedNetBirdDNSExit"
+    private let exitProfileKey = "managedNetBirdProfile"
     private let restoreKey = "restoreTailscaleDNSFor"
     private let defaults: UserDefaults
     private let tailscale: Tailscale
@@ -83,11 +89,17 @@ actor NetBirdDNS {
         switch action {
         case .begin(let status):
             guard let id = status.activeID else { throw CancellationError() }
+            defaults.set(status.profileID, forKey: exitProfileKey)
             defaults.set(id, forKey: Self.exitKey)
+            guard defaults.synchronize() else { throw conflict }
             try await useNetBird(status)
         case let .refresh(status, verified):
             guard let managed = defaults.string(forKey: Self.exitKey) else { return }
             guard status.activeID == managed else { return try await restore(ending: true) }
+            if let original = defaults.string(forKey: exitProfileKey), original != status.profileID {
+                try await restore(ending: true)
+                throw TunnelError.message("NetBird account changed. Verify DNS before reconnecting.")
+            }
             guard verified else { return try await restore(ending: false) }
             do {
                 try await useNetBird(status)
@@ -104,11 +116,18 @@ actor NetBirdDNS {
         }
     }
 
-    static let missingDNS = TunnelError.message("Assign an all-domain nameserver to this Mac in NetBird.")
+    static func requireDefault(_ status: Status) throws {
+        switch status.defaultDNS {
+        case .ready: return
+        case .missing: throw TunnelError.message("Assign an all-domain nameserver to this Mac in NetBird.")
+        case .unavailable: throw TunnelError.message("NetBird DNS is unavailable. Check the nameserver status in NetBird and try again.")
+        }
+    }
+
     private let conflict = TunnelError.message("macOS isn’t using NetBird DNS. Check your VPN and DNS settings.")
 
     private func useNetBird(_ status: Status) async throws {
-        guard status.hasDefaultDNS else { throw Self.missingDNS }
+        try Self.requireDefault(status)
         switch try await resolver() {
         case .netBird: return
         case .other: throw conflict
@@ -121,15 +140,17 @@ actor NetBirdDNS {
         }
         let state = try await tailscale.status()
         guard state.activeID == nil, let profile = state.localID, !profile.isEmpty,
-              try await tailscale.acceptsDNS() else { throw conflict }
+              try await tailscale.acceptsDNS(),
+              try await tailscale.status().localID == profile else { throw conflict }
 
         // Record ownership BEFORE the write, including the identity of the
         // Tailscale profile. A failed command may still have changed the setting.
         defaults.set(profile, forKey: restoreKey)
+        guard defaults.synchronize() else { throw conflict }
         // A failed write or verification must not trigger a write/restore
         // loop on the resulting macOS network notifications.
         needsReconnect = true
-        try await tailscale.setDNS(false)
+        try await writeDNS(false, profile: profile)
         for _ in 0..<12 {
             if try await resolver() == .netBird {
                 needsReconnect = false
@@ -140,13 +161,32 @@ actor NetBirdDNS {
         throw conflict
     }
 
+    // The CLI targets the current profile. Bracket each write, including
+    // restoration, and keep the original marker if the account changes.
+    private func writeDNS(_ enabled: Bool, profile: String) async throws {
+        let preference = try await tailscale.acceptsDNS()
+        let current = try await tailscale.status()
+        guard current.localID == profile, enabled || current.activeID == nil else { throw TunnelError.dnsRestore }
+        if preference == enabled {
+            // A concurrent opt-out before our write belongs to the user.
+            if !enabled {
+                defaults.removeObject(forKey: restoreKey)
+                throw conflict
+            }
+            return
+        }
+        try await tailscale.setDNS(enabled)
+        guard try await tailscale.status().localID == profile else { throw TunnelError.dnsRestore }
+    }
+
     private func restore(ending: Bool) async throws {
         if let profile = defaults.string(forKey: restoreKey) {
             do {
                 guard try await tailscale.status().localID == profile else {
                     throw TunnelError.message("Tailscale account changed.")
                 }
-                if try await !tailscale.acceptsDNS() { try await tailscale.setDNS(true) }
+                if try await !tailscale.acceptsDNS() { try await writeDNS(true, profile: profile) }
+                guard try await tailscale.status().localID == profile else { throw TunnelError.dnsRestore }
             } catch {
                 // Keep the record for the next refresh or launch.
                 throw TunnelError.dnsRestore
@@ -156,6 +196,7 @@ actor NetBirdDNS {
         if ending, defaults.string(forKey: Self.exitKey) != nil {
             needsReconnect = false
             defaults.removeObject(forKey: Self.exitKey)
+            defaults.removeObject(forKey: exitProfileKey)
         }
     }
 }

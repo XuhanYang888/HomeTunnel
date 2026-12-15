@@ -37,6 +37,13 @@ func renderPreviews() {
             snapshot(panel, "panel-\(active)-\(dark)", dark: dark)
         }
         if !active {
+            model.preview(active: false, recovering: true)
+            let outline = RoundedRectangle(cornerRadius: PanelLayout.previewRadius, style: .continuous)
+            let recovering = Panel(model: model, settings: {})
+                .background(Color(nsColor: .windowBackgroundColor), in: outline)
+                .containerShape(outline)
+            snapshot(recovering, "panel-recovering", dark: false)
+            model.preview(active: false)
             let settings = SettingsView(model: model, preferences: model.preferences)
                 .background(Color(nsColor: .windowBackgroundColor))
             snapshot(settings, "settings", dark: false)
@@ -57,6 +64,7 @@ func renderPreviews() {
             model.previewSetup()
             snapshot(settings, "settings-netbird", dark: false)
             snapshot(settings, "settings-netbird-dark", dark: true)
+            snapshot(settings.font(.system(size: 18)).controlSize(.large), "settings-large", dark: false)
             model.preview(active: false)
             model.previewNetworks(["Campus"])
             model.previewSmart()

@@ -7,7 +7,9 @@ public struct Tailscale: RoutingClient {
 
     public init() {
         run = { arguments in
-            try await CommandOutput.read(Self.command(arguments), failure: arguments.first == "set"
+            let command = Self.command(arguments)
+            command.executableURL = try CommandOutput.checkedExecutable(Self.app.appendingPathComponent("Contents/MacOS/Tailscale"))
+            return try await CommandOutput.read(command, failure: arguments.first == "set"
                 ? "Tailscale couldn’t change the exit node. Check its settings."
                 : "Couldn’t reach Tailscale. Check that it’s running.")
         }
@@ -50,7 +52,15 @@ public struct Tailscale: RoutingClient {
 
     @discardableResult
     public func set(_ enabled: Bool, id: String) async throws -> Status {
-        let before = try await status()
+        try await mutate(enabled, id: id, before: status())
+    }
+
+    public func set(_ enabled: Bool, id: String, matching profile: String?) async throws -> Status {
+        let before = try await preflight(enabled, id: id, profile: profile)
+        return try await mutate(enabled, id: id, before: before)
+    }
+
+    private func mutate(_ enabled: Bool, id: String, before: Status) async throws -> Status {
         guard let argument = try before.argument(for: id, enable: enabled) else { return before }
         _ = try await run(["set", argument])
         let deadline = ContinuousClock.now + .seconds(4)
