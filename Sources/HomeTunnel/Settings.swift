@@ -78,7 +78,13 @@ struct SettingsView: View {
             }
         } footer: {
             if let message = model.wifiWarning {
-                warning(message)
+                HStack(alignment: .firstTextBaseline) {
+                    warning(message)
+                    if model.automatic && model.wifiAccess == .undetermined {
+                        Button("Allow Access…", action: model.requestWiFiAccess)
+                            .buttonStyle(.link).fixedSize()
+                    }
+                }
             } else if model.wifiSettings.previouslyUsedAwayRule {
                 note("The “when away” rule is off. Choose the Wi-Fi networks where you want HomeTunnel to connect.")
             } else if model.automatic {
@@ -353,7 +359,7 @@ struct WiFiNetworksSheet: View {
         model.readCurrentNetwork { current in
             reading = false
             guard let current, WiFiNetworks.valid(current) else {
-                captureError = "Connect to Wi-Fi and allow HomeTunnel in System Settings → Privacy & Security → Location Services."
+                captureError = model.wifiAccess.message
                 return
             }
             if !draft.add(current) { captureError = "The current network is already in the list." }

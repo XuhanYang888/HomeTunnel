@@ -164,7 +164,7 @@ struct Panel: View {
         let connected = model.active && !model.interrupted
         let dark = connected || scheme == .dark
         let switchColor: Color = model.interrupted ? .orange : .green
-        let requested = model.switching ?? model.active
+        let requested = model.reconnecting || (model.switching ?? model.active)
         let ink: Color = dark ? .white : Color(red: 0.06, green: 0.16, blue: 0.30)
         return ZStack(alignment: .top) {
             Landscape(night: false)
@@ -176,7 +176,7 @@ struct Panel: View {
                     Text("HomeTunnel").font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     HStack(spacing: 6) {
                         Text(model.title).font(.body.weight(.medium))
-                        if model.busy { ProgressView().controlSize(.mini).tint(ink) }
+                        if model.busy || model.reconnecting { ProgressView().controlSize(.mini).tint(ink) }
                     }
                 }
                 .foregroundStyle(ink)
@@ -196,7 +196,7 @@ struct Panel: View {
                     .frame(minHeight: 30)
                     .contentShape(Rectangle())
                     .disabled(!model.canToggle && model.switching != true)
-                    .help(model.switching == true ? "Cancel connection" : (model.mode == .smart ?
+                    .help(model.switching == true || model.reconnecting ? "Cancel connection" : (model.mode == .smart ?
                         "Toggle Smart Routing for HTTPS connections" : (model.active ? "Stop routing through home" : "Route internet through home")))
                     .accessibilityLabel(model.mode == .smart ? "Smart Routing" : "Route internet through home")
                     .accessibilityValue(model.title)

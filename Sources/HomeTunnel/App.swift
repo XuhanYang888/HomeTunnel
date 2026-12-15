@@ -3,6 +3,32 @@ import SwiftUI
 import Combine
 import TunnelCore
 
+private enum StatusIcon: String, CaseIterable {
+    case disconnected = "house"
+    case connected = "house.fill"
+    case warning = "exclamationmark.triangle"
+    case switching = "arrow.triangle.2.circlepath"
+
+    static let size = NSSize(width: 18, height: 18)
+
+    var image: NSImage? {
+        guard let symbol = NSImage(systemSymbolName: rawValue, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium, scale: .medium)) else { return nil }
+        // SF Symbols have different intrinsic sizes. Keep the template canvas
+        // and the button's alignment rect constant across state changes.
+        let image = NSImage(size: Self.size, flipped: false) { bounds in
+            let scale = min(bounds.width / symbol.size.width, bounds.height / symbol.size.height)
+            let width = symbol.size.width * scale
+            let height = symbol.size.height * scale
+            symbol.draw(in: NSRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2,
+                                   width: width, height: height))
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
 @main
 @MainActor
 final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
@@ -58,6 +84,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         NSApp.mainMenu = mainMenu
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        item.button?.imageScaling = .scaleNone
         item.button?.action = #selector(pressed)
         item.button?.target = self
         item.button?.setAccessibilityLabel("HomeTunnel")
@@ -138,19 +165,15 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     private var lastIconState = ""
-    private var lastSymbol = ""
+    private var lastSymbol: StatusIcon?
 
     private func updateIcon() {
-        // The progress glyph changes the status button's width and moves
-        // its attached popover. The open panel already shows a spinner.
-        let showProgress = model.busy && !wantsPanel && popover?.isShown != true
-        let symbol = showProgress ? "arrow.triangle.2.circlepath" :
-            (model.issue != nil ? "exclamationmark.triangle" : (model.active ? "house.fill" : "house"))
+        let showProgress = (model.busy || model.reconnecting) && !wantsPanel && popover?.isShown != true
+        let symbol: StatusIcon = showProgress ? .switching :
+            (model.issue != nil ? .warning : (model.active ? .connected : .disconnected))
         if symbol != lastSymbol {
             lastSymbol = symbol
-            let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "HomeTunnel")
-            icon?.isTemplate = true
-            item.button?.image = icon
+            item.button?.image = symbol.image
         }
         let state = model.title + (model.issue == nil ? "" : "!") + (model.awake ? " · Keep Awake" : "")
         guard lastIconState != state else { return }
@@ -263,6 +286,10 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         outsideClicks.removeAll()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model.refreshWiFiAccess()
+    }
+
     func applicationDidResignActive(_ notification: Notification) {
         // AppKit can suspend an inactive window's animation. Never depend on
         // a pending fade completion to dismiss after switching apps.
@@ -339,8 +366,27 @@ extension HomeTunnel {
             guard let host = popover.contentViewController?.view, let window = host.window else { exit(1) }
             let initial = window.frame
             let content = host.frame
-            for (active, switching) in [(false, true as Bool?), (true, nil), (true, false), (false, nil)] {
-                model.preview(active: active, switching: switching)
+            guard let button = item.button, let bar = button.window else { exit(1) }
+            let anchor = bar.convertToScreen(button.convert(button.bounds, to: nil))
+            for icon in StatusIcon.allCases {
+                button.image = icon.image
+                try? await Task.sleep(for: .milliseconds(180))
+                guard button.image?.size == StatusIcon.size, button.image?.isTemplate == true,
+                      bar.convertToScreen(button.convert(button.bounds, to: nil)) == anchor,
+                      window.frame == initial else {
+                    print("Status item moved for", icon.rawValue)
+                    exit(1)
+                }
+                print(icon.rawValue, "stable:", anchor)
+            }
+            lastSymbol = nil
+            updateIcon()
+            let states: [(Bool, Bool?, Bool)] = [
+                (false, true, false), (true, nil, false), (false, nil, true),
+                (true, nil, false), (true, false, false), (false, nil, false)
+            ]
+            for (active, switching, recovering) in states {
+                model.preview(active: active, switching: switching, recovering: recovering)
                 // Catch movement during the transition, even if the final
                 // frame returns to its original position.
                 for _ in 0..<20 {
@@ -353,6 +399,26 @@ extension HomeTunnel {
                 }
                 print(model.title, "stable:", window.frame, host.frame)
             }
+            // The warning adds a row. Only its bottom edge may move.
+            setPanelVisible(false)
+            try? await Task.sleep(for: .milliseconds(300))
+            model.preview(active: false, warning: true)
+            try? await Task.sleep(for: .milliseconds(200))
+            guard lastSymbol == .warning else { exit(1) }
+            postStatusClick()
+            try? await Task.sleep(for: .milliseconds(350))
+            for warning in [true, false, true] {
+                model.preview(active: false, warning: warning)
+                try? await Task.sleep(for: .milliseconds(350))
+                guard let frame = host.window?.frame, popover.isShown,
+                      lastSymbol == (warning ? .warning : .disconnected),
+                      frame.midX == initial.midX, frame.maxY == initial.maxY,
+                      bar.convertToScreen(button.convert(button.bounds, to: nil)) == anchor else {
+                    print("Warning shifted popover:", initial, host.window?.frame as Any)
+                    exit(1)
+                }
+            }
+            print("Warning open and recovery anchor stable")
             exit(0)
         }
     }

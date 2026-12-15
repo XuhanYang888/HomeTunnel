@@ -4,10 +4,32 @@ import CoreLocation
 import CoreWLAN
 import ServiceManagement
 
+enum WiFiAccess {
+    case undetermined, denied, granted
+
+    init(_ status: CLAuthorizationStatus) {
+        // Native macOS uses a single granted state for both request APIs.
+        switch status {
+        case .authorizedAlways: self = .granted
+        case .notDetermined: self = .undetermined
+        default: self = .denied
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .undetermined: "HomeTunnel needs permission to read Wi-Fi names."
+        case .denied: "Allow HomeTunnel in System Settings → Privacy & Security → Location Services."
+        case .granted: "Waiting for a Wi-Fi network with a readable name."
+        }
+    }
+}
+
 @MainActor
-protocol WiFiReading {
+protocol WiFiReading: AnyObject {
     var current: String? { get }
-    var accessGranted: Bool { get }
+    var access: WiFiAccess { get }
+    var authorizationChanged: (() -> Void)? { get set }
     func capture(_ completion: @escaping (String?) -> Void)
 }
 
@@ -18,33 +40,50 @@ final class WiFi: NSObject, CLLocationManagerDelegate, WiFiReading {
         manager.delegate = self
         return manager
     }()
-    private var pending: ((String?) -> Void)?
+    private var pending: [(String?) -> Void] = []
+    private var promptTimeout: Task<Void, Never>?
+    var authorizationChanged: (() -> Void)?
+    var access: WiFiAccess { WiFiAccess(manager.authorizationStatus) }
 
     var current: String? {
-        guard accessGranted,
-              let bytes = CWWiFiClient.shared().interface()?.ssidData() else { return nil }
-        return String(data: bytes, encoding: .utf8)
-    }
-
-    var accessGranted: Bool {
-        manager.authorizationStatus == .authorizedAlways
+        guard access == .granted, let interface = CWWiFiClient.shared().interface() else { return nil }
+        // Prefer the original bytes so saved names keep their exact spelling.
+        if let bytes = interface.ssidData(), !bytes.isEmpty {
+            return String(data: bytes, encoding: .utf8)
+        }
+        return interface.ssid()
     }
 
     func capture(_ completion: @escaping (String?) -> Void) {
-        if manager.authorizationStatus == .notDetermined {
-            pending = completion
-            manager.requestWhenInUseAuthorization()
-        } else {
-            completion(current)
+        guard access == .undetermined else { completion(current); return }
+        pending.append(completion)
+        guard pending.count == 1 else { return }
+        manager.requestWhenInUseAuthorization()
+        // macOS may skip a prompt if the app lost focus during the request.
+        // Leave Add Current Network usable even if no callback arrives.
+        promptTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            self?.finishCapture()
         }
     }
 
+    private func finishCapture() {
+        promptTimeout?.cancel()
+        promptTimeout = nil
+        guard !pending.isEmpty else { return }
+        let callbacks = pending
+        pending.removeAll()
+        let name = current
+        callbacks.forEach { $0(name) }
+    }
+
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        Task { @MainActor in
-            guard self.manager.authorizationStatus != .notDetermined else { return }
-            let completion = pending
-            pending = nil
-            completion?(current)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // A change in System Settings also matters with no sheet open.
+            authorizationChanged?()
+            if access != .undetermined { finishCapture() }
         }
     }
 }

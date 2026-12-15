@@ -36,6 +36,11 @@ actor FakeProvider: RoutingClient {
         return try status()
     }
 
+    func simulateLink(online: Bool, selected: String? = nil, error: TunnelError? = nil) {
+        self.online = online
+        active = selected
+        failure = error
+    }
     func slowWrite() { delay = true }
     func loseConfirmation() { failAfterWrite = true }
 }
@@ -152,4 +157,31 @@ actor FakeProvider: RoutingClient {
     let result = try await service.connect(.tailscale, id: "ts", backupID: "nb", replacingOwned: true)
     #expect(result.provider == .tailscale)
     #expect(await spare.changes.isEmpty)
+}
+
+@Test func onlyRepairOwnedStaleExitOnConfirmedDirectRoute() async throws {
+    actor Probe {
+        var verified = false
+        func check(_ address: String?, direct: Bool) -> Bool {
+            if address == nil { return direct }
+            defer { verified = true }
+            return verified
+        }
+    }
+    for direct in [false, true] {
+        let primary = FakeProvider("ts", selected: "ts")
+        let probe = Probe()
+        let service = Routing(tailscale: primary, netBird: FakeProvider("nb"),
+                              check: { await probe.check($0, direct: direct) })
+        if direct {
+            let result = try await service.connect(.tailscale, id: "ts", replacingOwned: true)
+            #expect(result.status.activeID == "ts")
+            #expect(await primary.changes == [false, true])
+        } else {
+            await #expect(throws: CancellationError.self) {
+                try await service.connect(.tailscale, id: "ts", replacingOwned: true)
+            }
+            #expect(await primary.changes.isEmpty)
+        }
+    }
 }

@@ -144,8 +144,20 @@ public struct Routing: Sendable {
         }
         if home.online {
             if replacingOwned {
-                guard first.activeID == id, await verified(first) else { throw CancellationError() }
-                return Connection(provider: provider, status: first)
+                guard first.activeID == id else { throw CancellationError() }
+                if await verified(first) { return Connection(provider: provider, status: first) }
+                // The provider may still list our exit after wake while the
+                // kernel has already reverted to a direct route. Never cycle
+                // an exit when a different VPN is carrying the traffic.
+                try await requireIdle(provider.other)
+                guard first.localAddress != nil, await check(nil) else { throw CancellationError() }
+                if provider == .netBird { try requireDNS(first) }
+                try Task.checkCancellation()
+                guard try await primary.status().activeID == id else { throw CancellationError() }
+                _ = try await disconnect(provider, id: id)
+                try Task.checkCancellation()
+                try await requireIdle(provider.other)
+                return try await activate(provider, id: id)
             }
             try await requireIdle(provider.other)
             if provider == .netBird { try requireDNS(first) }

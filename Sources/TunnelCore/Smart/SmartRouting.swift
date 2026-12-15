@@ -27,6 +27,7 @@ public actor SmartRouting: SmartRoutingService {
     private let makeProxy: (String) throws -> SmartProxy
     private var proxy: SmartProxy?
     private var relay: HomeRelay?
+    private var nextProbe = ContinuousClock.now
     private var restoring: Task<Void, Error>?
 
     public static func watchProxy(_ token: String) async {
@@ -56,6 +57,7 @@ public actor SmartRouting: SmartRoutingService {
             try await link.verifyForward()
             try Task.checkCancellation()
             let listener = try makeProxy(link.socket)
+            nextProbe = .now + .seconds(30)
             relay = link
             proxy = listener
             let port = try await listener.start()
@@ -87,10 +89,19 @@ public actor SmartRouting: SmartRoutingService {
     }
 
     public func countIfHealthy() async -> Int? {
-        guard let proxy, relay?.running == true, settings.isActive,
+        guard let proxy, let relay, relay.running, settings.isActive,
               await SystemRoute.matches(nil), proxy.status.listening else { return nil }
+        // A sleeping Mac can retain a live SSH process with a dead forward.
+        if ContinuousClock.now >= nextProbe {
+            do { try await relay.verifyForward() } catch { return nil }
+            guard self.relay === relay, relay.running else { return nil }
+            nextProbe = .now + .seconds(30)
+        }
         return proxy.status.count
     }
 
-    public func clearCache() { proxy?.clearCache() }
+    public func clearCache() {
+        nextProbe = .now
+        proxy?.clearCache()
+    }
 }

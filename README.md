@@ -15,7 +15,7 @@ HomeTunnel 1.3.0 adds [Smart Routing](#smart-routing). Full Tunnel remains the d
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.3.0-macOS-arm64.zip.sha256` in that folder.
+The downloadable app is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify a download, save the ZIP and its .sha256 file together, then run `shasum -a 256 -c HomeTunnel-1.3.2-macOS-arm64.zip.sha256` in that folder.
 
 ## Using the app
 
@@ -65,7 +65,7 @@ HomeTunnel automatically checks DNS for both manual and backup NetBird connectio
 ## Auto-Connect on selected Wi-Fi networks
 
 1. Open **Settings → Auto-Connect → Choose Networks…**. Use **Add Current Network** or type a Wi-Fi name and click **Add**. Repeat for each network, then click **Save**.
-2. Turn on **Connect on selected Wi-Fi networks**. Allow HomeTunnel to use Location Services so macOS can provide the current Wi-Fi name. If access was denied, open **System Settings → Privacy & Security → Location Services**.
+2. Turn on **Connect on selected Wi-Fi networks**. Allow HomeTunnel to use Location Services so macOS can provide the current Wi-Fi name. After an update, open HomeTunnel once if macOS needs to ask again. You can also click **Allow Access…** in Auto-Connect when permission is pending. If access was denied, open **System Settings → Privacy & Security → Location Services**.
 3. Use **Edit Networks…** to change the list. The minus button removes a name. **Cancel** discards edits. Turning off Auto-Connect keeps the list and leaves any current connection under manual control.
 
 The list starts empty and Auto-Connect starts off, including on upgrade. The old home network is never added automatically. Names stay on this Mac. Matching includes capitalization and spaces. Different networks with the same name trigger the same rule.
@@ -75,6 +75,12 @@ HomeTunnel waits for two matching readings, including after wake. Joining a list
 - A manual disconnect lasts until you join another Wi-Fi network or restart HomeTunnel. Manual connections and exits already active at launch stay under your control.
 - Ethernet or an unreadable name leaves routing unchanged. Traffic may use the direct connection while a switch is pending. For Full Tunnel with NetBird as the primary provider, verify the exit by connecting manually once before using Auto-Connect.
 - Keep HomeTunnel running for automatic switching. Enable **Launch at login** in Settings to start it when you log in. The optional Control–Option–H shortcut toggles routing manually.
+
+### Sleep and connection recovery
+
+HomeTunnel 1.3.2 checks your connection after wake and while the menu is closed. If a session started by HomeTunnel drops, the menu shows **Reconnecting…**. HomeTunnel retries after 2, 5, 10, 20 and then every 30 seconds while the session is still wanted. A restored network path can trigger an earlier check. Turn the switch off to cancel recovery.
+
+Auto-Connect waits for a confirmed match with your saved networks, even when you rejoin the same Wi-Fi. Manual sessions can resume independently of the list. Smart Routing checks the SSH forward after a network change and periodically while connected. Full Tunnel checks the selected exit and the system route. The usual provider and backup checks still apply. Traffic can go direct during recovery.
 
 ## Build and verify
 
@@ -87,7 +93,9 @@ swift test
 Scripts/preview.sh
 ```
 
-Run the packaged app to use Launch at Login and Location Services. The build is locally signed for personal use. Rebuilds can require renewed macOS permissions. The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` with Tailscale active for an interactive smoke check. Leave the popover in focus until Settings opens.
+Run the packaged app to use Launch at Login and Location Services. The default ad hoc signature changes with the executable. macOS may ask for Location Services access again after an update even if HomeTunnel appears enabled in System Settings. If you have an Apple signing identity, you can use the same identity across builds by setting `HOMETUNNEL_SIGN_IDENTITY` to its name or fingerprint when running `Scripts/build.sh`.
+
+The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` with Tailscale active for an interactive smoke check. Leave the popover in focus until Settings opens.
 
 For an optional live routing test, begin with no exit node selected and a single approved home device. This briefly changes the system route, performs IP lookups, checks peer counters and restores direct routing. Verify the exit node in Tailscale if the test is interrupted.
 

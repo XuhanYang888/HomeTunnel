@@ -132,9 +132,15 @@ private actor FakeSmart: SmartRoutingService {
     var started: [Provider] = []
     var stopped = 0
     var healthy = false
+    var failNext = false
+    func failOnce() { failNext = true }
     func recover() {}
-    func start(destination: SmartDestination, user: String) {
+    func start(destination: SmartDestination, user: String) throws {
         started.append(destination.provider)
+        if failNext {
+            failNext = false
+            throw TunnelError.message("Relay unavailable")
+        }
         healthy = true
     }
     func stop() { stopped += 1; healthy = false }
@@ -196,7 +202,8 @@ private actor FakeSmart: SmartRoutingService {
 @Test @MainActor func smartRoutingFollowsSelectedWiFiWithoutSelectingAnExit() async throws {
     final class SampleWiFi: WiFiReading {
         var current: String? = "Office"
-        var accessGranted = true
+        var access: WiFiAccess = .granted
+        var authorizationChanged: (() -> Void)?
         func capture(_ completion: @escaping (String?) -> Void) { completion(current) }
     }
     let suite = "app.hometunnel.test.\(UUID().uuidString)"
@@ -258,4 +265,33 @@ private actor FakeSmart: SmartRoutingService {
         #expect(await backup.changes.isEmpty)
         try await model.stop()
     }
+}
+
+@Test(arguments: [true, false]) @MainActor func manualSmartRoutingRebuildsDeadRelayAfterSleep(transientFailure: Bool) async throws {
+    let suite = "app.hometunnel.test.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(RoutingMode.smart.rawValue, forKey: "routingMode")
+    defaults.set("ts", forKey: "node")
+    let ts = FakeProvider("ts")
+    let service = Routing(tailscale: ts, netBird: FakeProvider("nb"), check: { $0 == nil })
+    let smart = FakeSmart()
+    let model = TunnelModel(defaults: defaults, smart: smart, makeRouter: { _ in service })
+    model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+    await model.refresh()
+    model.toggle()
+    for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(model.active)
+    model.willSleep()
+    if transientFailure { await smart.failOnce() }
+    await smart.drop()
+    model.wake()
+    await model.refresh()
+    for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(20)) }
+    #expect(model.reconnecting && !model.active)
+    for _ in 0..<260 where !model.active { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(await smart.started.count == (transientFailure ? 3 : 2))
+    #expect(model.active && !model.reconnecting)
+    #expect(await ts.changes.isEmpty)
+    try await model.stop()
 }

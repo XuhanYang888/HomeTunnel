@@ -6,9 +6,14 @@ import Testing
 @MainActor
 private final class SimulatedWiFi: WiFiReading {
     var name: String?
-    var accessGranted = true
-    var current: String? { accessGranted ? name : nil }
-    func capture(_ completion: @escaping (String?) -> Void) { completion(current) }
+    var access: WiFiAccess = .granted
+    var authorizationChanged: (() -> Void)?
+    var current: String? { access == .granted ? name : nil }
+    var requests = 0
+    func capture(_ completion: @escaping (String?) -> Void) {
+        requests += 1
+        completion(current)
+    }
 }
 
 @MainActor
@@ -66,10 +71,10 @@ private struct AutomationFixture {
     #expect(f.model.active && f.model.routeVerified)
     try await f.observe("Phone")
     try await f.observe(nil)
-    f.wifi.accessGranted = false
+    f.wifi.access = .denied
     try await f.observe("Home")
     #expect(f.model.wifiWarning != nil)
-    f.wifi.accessGranted = true
+    f.wifi.access = .granted
     f.model.updatePath(interfaces: ["en1"], wireless: false, disconnected: false)
     try await f.observe("Home")
     #expect(await f.primary.changes == [true])
@@ -180,5 +185,133 @@ private struct AutomationFixture {
     }
     #expect(f.model.active)
     #expect(await f.primary.changes == [true])
+    try await f.finish()
+}
+
+@Test @MainActor func restoredLocationPermissionReevaluatesSelectedNetworkInBackground() async throws {
+    let f = AutomationFixture()
+    f.wifi.access = .denied
+    try await f.observe("Campus")
+    #expect(f.model.wifiWarning == WiFiAccess.denied.message)
+    #expect(await f.primary.changes.isEmpty)
+
+    // No open settings window, network change, or manual refresh.
+    f.wifi.access = .granted
+    f.wifi.authorizationChanged?()
+    #expect(f.model.wifiWarning == nil)
+    for _ in 0..<100 where !f.model.active { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(f.model.active)
+    #expect(await f.primary.changes == [true])
+
+    f.wifi.access = .denied
+    f.wifi.authorizationChanged?()
+    #expect(f.model.wifiWarning == WiFiAccess.denied.message)
+    #expect(f.model.active)
+    f.wifi.name = "Guest"
+    f.wifi.access = .granted
+    f.wifi.authorizationChanged?()
+    for _ in 0..<100 where f.model.active { try await Task.sleep(for: .milliseconds(30)) }
+    #expect(await f.primary.changes == [true, false])
+    try await f.finish()
+}
+
+@Test @MainActor func permissionAndMissingWiFiAreSeparateAndPreserveManualOff() async throws {
+    let f = AutomationFixture()
+    f.wifi.access = .undetermined
+    try await f.observe(nil)
+    #expect(f.model.wifiWarning == WiFiAccess.undetermined.message)
+    f.wifi.access = .granted
+    f.model.refreshWiFiAccess()
+    #expect(f.model.wifiWarning == WiFiAccess.granted.message)
+    #expect(await f.primary.changes.isEmpty)
+    try await f.observe("Campus")
+    f.model.toggle()
+    try await f.settle()
+    f.wifi.access = .denied
+    f.wifi.authorizationChanged?()
+    f.wifi.access = .granted
+    f.wifi.authorizationChanged?()
+    try await f.observe("Campus")
+    #expect(f.model.wifiWarning == nil)
+    #expect(await f.primary.changes == [true, false])
+    try await f.finish()
+}
+
+
+@Test @MainActor func savedWiFiRuleCanRequestAccessAgainAfterUpdate() async throws {
+    let f = AutomationFixture()
+    try await f.model.stop()
+    f.wifi.access = .undetermined
+    let service = Routing(tailscale: f.primary, netBird: f.spare, check: { _ in true })
+    let model = TunnelModel(defaults: f.defaults, wifi: f.wifi, makeRouter: { _ in service })
+    let initial = f.wifi.requests
+    model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+    await model.refresh()
+    #expect(f.wifi.requests == initial)
+    model.refreshWiFiAccess()
+    model.refreshWiFiAccess()
+    #expect(f.wifi.requests == initial + 1)
+    #expect(await f.primary.changes.isEmpty)
+    try await model.stop()
+    f.defaults.removePersistentDomain(forName: f.suite)
+}
+
+@Test @MainActor func sameNetworkWakeRetriesAfterProviderRecovers() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    f.model.willSleep()
+    f.model.updatePath(interfaces: [], wireless: false, disconnected: true)
+    await f.primary.simulateLink(online: false, error: .inactive("Starting"))
+    f.model.wake()
+    await f.model.refresh()
+    #expect(f.model.reconnecting)
+    f.model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+    try await f.observe("Campus")
+    await f.primary.simulateLink(online: true)
+    for _ in 0..<200 where !f.model.active { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(await f.primary.changes == [true, true])
+    #expect(f.model.active && !f.model.reconnecting)
+    try await f.finish()
+}
+
+@Test @MainActor func manualOffCancelsWakeRetryEvenWithoutWiFi() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    f.model.willSleep()
+    f.model.updatePath(interfaces: [], wireless: false, disconnected: true)
+    await f.primary.simulateLink(online: true)
+    f.model.wake()
+    await f.model.refresh()
+    #expect(f.model.title == "Reconnecting…")
+    f.model.toggle()
+    f.model.updatePath(interfaces: ["en0"], wireless: true, disconnected: false)
+    try await f.observe("Campus")
+    #expect(!f.model.reconnecting && !f.model.active)
+    #expect(await f.primary.changes == [true])
+    try await f.finish()
+}
+
+@Test @MainActor func interruptedAutoConnectDoesNotResumeOnUnlistedWiFi() async throws {
+    let f = AutomationFixture()
+    try await f.observe("Campus")
+    f.model.willSleep()
+    await f.primary.simulateLink(online: true)
+    f.model.wake()
+    try await f.observe("Guest")
+    #expect(!f.model.reconnecting && !f.model.active)
+    #expect(await f.primary.changes == [true])
+    try await f.finish()
+}
+
+@Test @MainActor func offlineOwnedExitFallsBackAfterWake() async throws {
+    let f = AutomationFixture(backup: true)
+    try await f.observe("Campus")
+    f.model.willSleep()
+    await f.primary.simulateLink(online: false, selected: "ts")
+    f.model.wake()
+    for _ in 0..<150 where !f.model.usingBackup { try await Task.sleep(for: .milliseconds(40)) }
+    #expect(f.model.active && f.model.usingBackup && !f.model.reconnecting)
+    #expect(await f.primary.changes == [true, false])
+    #expect(await f.spare.changes == [true])
     try await f.finish()
 }

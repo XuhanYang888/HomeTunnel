@@ -13,6 +13,7 @@ swiftc -parse-as-library Scripts/Icon.swift -o .build/create-icon
 .build/create-icon
 iconutil -c icns .build/HomeTunnel.iconset -o "$app/Contents/Resources/HomeTunnel.icns"
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign - --identifier app.hometunnel.mac "$app"
+# Reuse the same signing identity across updates when one is available.
+codesign --force --sign "${HOMETUNNEL_SIGN_IDENTITY:--}" --identifier app.hometunnel.mac "$app"
 codesign --verify --strict --verbose "$app"
 echo "$app"
