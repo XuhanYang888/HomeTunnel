@@ -15,7 +15,7 @@ Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routin
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The [HomeTunnel 1.3.3 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.3/HomeTunnel-1.3.3-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.3/HomeTunnel-1.3.3-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.3-macOS-arm64.zip.sha256` there.
+The [HomeTunnel 1.3.4 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.4/HomeTunnel-1.3.4-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.4/HomeTunnel-1.3.4-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.4-macOS-arm64.zip.sha256` there.
 
 When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
 
@@ -44,7 +44,7 @@ Use this mode to keep normal traffic on Wi-Fi and try home for individual HTTPS 
 
 3. Disconnect any active exit, open **Settings → Routing → Smart Routing**, and check **Home Mac username**. Turn on the menu bar switch. The selected Wi-Fi Auto-Connect rule also works with this mode. Disconnect before changing modes.
 
-Smart Routing uses a temporary HTTPS proxy on the laptop’s loopback interface. It needs a direct Wi-Fi connection and permission to change this network service’s proxy settings. It refuses to replace an existing proxy. The home helper runs inside the SSH session and uses private Unix sockets. No service is installed on the home Mac. Both Tailscale and NetBird can carry SSH. A verified NetBird backup must present the same trusted home key as the Tailscale device when the primary address is available.
+Smart Routing uses a temporary HTTPS proxy on the laptop’s loopback interface. It needs a direct Wi-Fi connection and permission to change this network service’s proxy settings. It refuses to replace an existing proxy. The home helper uses private Unix sockets and runs for the SSH session. A DNS repair already underway can finish restoring the original preference after SSH closes. No service is installed on the home Mac. Both Tailscale and NetBird can carry SSH. A verified NetBird backup must present the same trusted home key as the Tailscale device when the primary address is available.
 
 **How retries work.** After a direct DNS or TCP failure, the home Mac resolves the hostname and tries to connect. If the first connection takes longer than 800 ms, the other path can race it. A TCP connection can also close, reset or stall when the browser starts TLS. If that happens before a reply, HomeTunnel can retry the initial TLS ClientHello once on the other path. It holds back any following data, including TLS early data, until a path replies. It never retries a page request or form submission. The browser still checks the site’s certificate.
 
@@ -59,6 +59,18 @@ After a direct failure and a TLS reply through home, that exact hostname prefers
 The helper restricts connections to public addresses on port 443. The proxy rejects unrecognized openings on the home path and closes idle streams after ten minutes.
 
 **Recovery.** Turning the switch off or quitting removes HomeTunnel’s proxy. A separate process watches for an unexpected exit, and launch retries unfinished cleanup. If macOS prevents recovery, check **System Settings → Wi-Fi → Details → Proxies → Secure Web Proxy (HTTPS)**. Disable a stale HomeTunnel entry pointing to `127.0.0.1` only after confirming it belongs to HomeTunnel.
+
+### Automatic home DNS repair
+
+A working SSH connection can coexist with a stalled resolver on the home Mac. Smart Routing checks home DNS at startup, about every two minutes and after slow or failed home lookups. It looks up `www.apple.com` and `www.wikipedia.org` on the home Mac. These checks don't open pages or send browsing history. The menu shows a warning if both names repeatedly fail. Direct traffic can continue while the home path recovers.
+
+To allow a repair, disconnect, select **Smart Routing → Tailscale** in Settings, choose your home device and turn on **Automatically repair home DNS**. Reconnect. Permission is off by default and tied to the selected Tailscale device ID. A trusted NetBird backup can carry the SSH session to the same Mac. This setting doesn't change Full Tunnel or repair NetBird DNS.
+
+HomeTunnel only refreshes Tailscale DNS if the home profile matches, no exit is selected there, Tailscale DNS is enabled and is the default, both test queries to its forwarder time out or return server errors, and a DNS server on the physical network still answers. The helper uses the official client in `/Applications/Tailscale.app` and the existing SSH login without sudo. A single broken website or a negative DNS answer won't trigger a refresh.
+
+During repair, HomeTunnel briefly turns off **Use Tailscale DNS settings** on the home Mac and turns it back on. All apps on that Mac may use the physical network’s DNS during this interval and MagicDNS names may briefly stop resolving. The helper checks the original profile before restoring, verifies the preference and tests fresh lookups. Pending home lookups can retry once before connecting. The helper stores a cooldown file under `~/Library/Caches/app.hometunnel.mac` to limit changes to once per ten minutes per home node and SSH account.
+
+If the menu says **Check home DNS**, verify the original account and DNS preference in Tailscale on the home Mac, then reconnect. Avoid switching Tailscale accounts during repair. A power loss or account change can prevent automatic restoration.
 
 ## Keep Awake
 

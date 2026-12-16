@@ -189,6 +189,15 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                         .disabled(model.configurationLocked)
                 }
+                if model.provider == .tailscale {
+                    Divider()
+                    Toggle(isOn: Binding(get: { model.repairsHomeDNS }, set: { model.setHomeDNSRepair($0) })) {
+                        Text("Automatically repair home DNS").frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityLabel("Automatically repair home DNS")
+                    .disabled(model.configurationLocked || model.homeID == nil)
+                    .help("Disconnect to change DNS repair for this home Mac")
+                }
             }
             if model.provider == .tailscale && (model.backupReady || model.backupEnabled) {
                 Divider()
@@ -206,6 +215,9 @@ struct SettingsView: View {
                         note("HTTPS uses Wi-Fi first. Slow or failed connections try home. Disconnect to change routing.")
                     } else {
                         note("Smart Routing uses a temporary Wi-Fi HTTPS proxy. Slow or failed connections try home via SSH. Your home Mac needs Remote Login, a trusted SSH key and Python 3.")
+                    }
+                    if model.provider == .tailscale {
+                        note("Repair briefly turns Tailscale DNS off and back on over SSH. This affects all apps on the home Mac.")
                     }
                 } else if model.usingBackup {
                     note("Using the NetBird backup. Disconnect to return to Tailscale.")

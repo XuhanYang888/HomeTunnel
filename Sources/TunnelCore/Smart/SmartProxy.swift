@@ -249,7 +249,8 @@ private final class WebSession: @unchecked Sendable {
             let cached = target.canTryHome && self.prefersHome?(target.host) == true
             self.attempt(home: cached)
             self.queue.asyncAfter(deadline: .now() + self.stagger) { [weak self] in self?.attempt(home: !cached) }
-            self.queue.asyncAfter(deadline: .now() + 12) { [weak self] in
+            // A shared home DNS repair can outlast the direct TCP attempt.
+            self.queue.asyncAfter(deadline: .now() + 27) { [weak self] in
                 if self?.acknowledged == false { self?.reject("504 Gateway Timeout") }
             }
         }
@@ -283,7 +284,7 @@ private final class WebSession: @unchecked Sendable {
             }
         }
         connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + (useHome ? 9 : 6)) { [weak self, weak connection] in
+        queue.asyncAfter(deadline: .now() + (useHome ? 24 : 6)) { [weak self, weak connection] in
             guard let self, let connection, connection === (useHome ? self.home : self.local) else { return }
             self.failed(home: useHome)
         }

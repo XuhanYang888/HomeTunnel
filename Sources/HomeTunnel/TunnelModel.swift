@@ -17,6 +17,22 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var mode: RoutingMode
     @Published private(set) var sshUser: String
     @Published private(set) var homeConnections = 0
+    @Published private(set) var homeDNS = HomeDNS.ready
+    @Published private var dnsRepairNode: String?
+    var repairsHomeDNS: Bool {
+        guard let dnsRepairNode else { return false }
+        return dnsRepairNode == (usingBackup ? defaults.string(forKey: "node") :
+                                 (provider == .tailscale ? homeID : nil))
+    }
+
+    func setHomeDNSRepair(_ enabled: Bool) {
+        guard !configurationLocked, mode == .smart, provider == .tailscale, let homeID else { return }
+        dnsRepairNode = enabled ? homeID : nil
+        defaults.set(dnsRepairNode, forKey: "dnsRepairNode")
+    }
+
+    var checkingHomeDNS: Bool { homeDNS == .checking || homeDNS == .repairing }
+
     @Published private var smartConnected = false
     private let smart: any SmartRoutingService
     private let power = KeepAwake()
@@ -107,6 +123,7 @@ final class TunnelModel: ObservableObject {
             handoff?["netBirdExit"] as? String == defaults.string(forKey: "netBirdExit")
         if handoff != nil { defaults.removeObject(forKey: "smartHandoff") }
         mode = RoutingMode(rawValue: defaults.string(forKey: "routingMode") ?? "") ?? .full
+        dnsRepairNode = defaults.string(forKey: "dnsRepairNode")
         sshUser = defaults.string(forKey: "sshUser") ?? NSUserName()
         self.wifi = wifi ?? WiFi()
         self.makeRouter = makeRouter
@@ -212,7 +229,7 @@ final class TunnelModel: ObservableObject {
         return status?.peers.contains(where: { $0.address == address && $0.onDemand }) == true
     }
     var active: Bool { mode == .smart ? smartConnected : homeID != nil && status?.activeID == homeID }
-    var interrupted: Bool { active && (!routeVerified || ipv6Warning || node?.online != true || dnsError != nil || proxyError != nil) }
+    var interrupted: Bool { active && (!routeVerified || homeDNS != .ready || ipv6Warning || node?.online != true || dnsError != nil || proxyError != nil) }
     var otherNode: Bool { status?.activeID != nil && (mode == .smart || !active) }
     var busy: Bool { switching != nil }
     var canToggle: Bool {
@@ -236,6 +253,16 @@ final class TunnelModel: ObservableObject {
         if otherNode { return "Another exit is selected. Disconnect it in \(provider.rawValue)." }
         if provider == .netBird && node != nil && node?.address == nil {
             return "Choose the home peer for this NetBird exit in Settings."
+        }
+        if smartConnected && routeVerified && node?.online == true {
+            switch homeDNS {
+            case .restoreFailed:
+                return "Couldn’t confirm DNS restoration. Check Tailscale DNS on your home Mac."
+            case .unavailable:
+                return "Your home Mac can’t resolve websites. Check its internet and DNS settings."
+            case .checking, .repairing: return nil
+            case .ready: break
+            }
         }
         if interrupted {
             if let commandError { return commandError }
@@ -261,6 +288,15 @@ final class TunnelModel: ObservableObject {
         if failure != nil { return "Unavailable" }
         if otherNode { return "Other exit node" }
         if status == nil { return "Checking…" }
+        if smartConnected && routeVerified && node?.online == true {
+            switch homeDNS {
+            case .checking: return "Checking home DNS…"
+            case .repairing: return "Repairing home DNS…"
+            case .restoreFailed: return "Check home DNS"
+            case .unavailable: return "Home DNS unavailable"
+            case .ready: break
+            }
+        }
         if mode == .smart { return interrupted ? "Interrupted" : (active ? "Smart Routing" : "Smart Routing off") }
         if active { return interrupted ? "Interrupted" : "Connected" }
         return "Disconnected"
@@ -417,6 +453,7 @@ final class TunnelModel: ObservableObject {
             guard version == revision, !Task.isCancelled else { return }
             let latest = try await service.client(provider).status()
             let count = smartConnected ? await smart.countIfHealthy() : nil
+            let homeState = count == nil ? HomeDNS.ready : await smart.homeDNS
             let verified = mode == .smart ? count != nil && !cleanupPending : await service.verified(latest)
             guard version == revision, !Task.isCancelled else { return }
             let split = mode == .full && verified && latest.activeID == homeID
@@ -427,6 +464,7 @@ final class TunnelModel: ObservableObject {
             catch { warning = error.localizedDescription }
             guard version == revision, !Task.isCancelled else { return }
             if dnsError != warning { dnsError = warning }
+            if homeDNS != homeState { homeDNS = homeState }
             if let count, count != homeConnections { homeConnections = count }
             if mode == .full {
                 if ownedProfile != nil && latest.profileID == nil {
@@ -790,11 +828,14 @@ final class TunnelModel: ObservableObject {
             }
             guard enabled else { commandError = afterStop; return }
             let primary = backupReady ? defaults.string(forKey: "node") : nil
-            let destination = try await router.smartDestination(provider, id: id, backupID: backupID,
-                                                                 trustedPrimary: primary)
+            var destination = try await router.smartDestination(provider, id: id, backupID: backupID,
+                                                                  trustedPrimary: primary)
+            if repairsHomeDNS { destination.dnsRepairNode = dnsRepairNode }
             try Task.checkCancellation()
             try await smart.start(destination: destination, user: sshUser)
+            let initialDNS = await smart.homeDNS
             try Task.checkCancellation()
+            homeDNS = initialDNS
             if destination.provider != provider { display(destination.provider, backup: true) }
             smartConnected = true
             routeOrigin = origin
@@ -824,6 +865,7 @@ final class TunnelModel: ObservableObject {
         proxyError = nil
         smartConnected = false
         homeConnections = 0
+        homeDNS = .ready
         routeVerified = false
         routeOrigin = nil
         if usingBackup { display(.tailscale) }
@@ -988,7 +1030,8 @@ final class TunnelModel: ObservableObject {
 
 #if DEBUG
 extension TunnelModel {
-    func previewSmart() {
+    func previewSmart(dns: HomeDNS = .ready) {
+        homeDNS = dns
         mode = .smart
         sshUser = "alex"
         smartConnected = true
@@ -1022,6 +1065,7 @@ extension TunnelModel {
         provider = .tailscale
         usingBackup = false
         backupEnabled = false
+        homeDNS = .ready
         previewing = true
         showIP = true
         routeVerified = active

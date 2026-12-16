@@ -177,7 +177,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private func updateIcon() {
         let message = model.issue ?? model.automationWarning
         let warning = message != nil
-        let showProgress = !warning && (model.busy || model.reconnecting) && !wantsPanel && popover?.isShown != true
+        let showProgress = !warning && (model.busy || model.reconnecting || model.checkingHomeDNS) && !wantsPanel && popover?.isShown != true
         let symbol: StatusIcon = showProgress ? .switching :
             (warning ? .warning : (model.active && !model.mayGoDirect ? .connected : .disconnected))
         if symbol != lastSymbol {
@@ -419,6 +419,11 @@ extension HomeTunnel {
         verify(form, ["Routing", "Provider", "Home device", "Launch at login", "Show public IP address",
                       "Toggle home routing with Control Option H", "Connect on selected Wi-Fi networks",
                       "Choose Networks…"])
+        model.previewSmart(dns: .repairing)
+        try? await Task.sleep(for: .milliseconds(350))
+        verify(form, ["Home Mac SSH username", "Automatically repair home DNS"])
+        model.preview(active: false)
+        try? await Task.sleep(for: .milliseconds(350))
         guard let choose = controls(form)["Choose Networks…"]?.first,
               choose.accessibilityPerformPress?() == true else { print("Choose Networks action failed"); exit(1) }
         try? await Task.sleep(for: .milliseconds(500))

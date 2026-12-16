@@ -74,6 +74,10 @@ func renderPreviews() {
                 .containerShape(frame)
             snapshot(smartPanel, "panel-smart", dark: true)
             snapshot(settings, "settings-smart", dark: false)
+            model.previewSmart(dns: .repairing)
+            snapshot(smartPanel, "panel-dns-repair", dark: false)
+            model.previewSmart(dns: .unavailable)
+            snapshot(smartPanel, "panel-dns-failed", dark: true)
         }
     }
 }

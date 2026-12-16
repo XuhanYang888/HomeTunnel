@@ -76,19 +76,32 @@ final class HomeRelay {
         }
     }
 
+    // Authorize only a successfully published session. The private SSH
+    // stdin is separate from every browser connection and health probe.
+    func allowDNSRepair(node: String) throws {
+        let output = input.fileHandleForWriting
+        guard running, (1...128).contains(node.utf8.count),
+              node.utf8.allSatisfy({ (33...126).contains($0) }),
+              fcntl(output.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw TunnelError.message("Couldn’t enable DNS repair for this home Mac.")
+        }
+        try output.write(contentsOf: Data((node + "\n").utf8))
+    }
+
     // An SSH session can authenticate even when stream forwarding is denied.
     // Exercise both Unix sockets before changing any system proxy setting.
-    func verifyForward(isolation: isolated (any Actor)? = #isolation) async throws {
+    @discardableResult
+    func verifyForward(isolation: isolated (any Actor)? = #isolation) async throws -> HomeDNS {
         let path = socket
-        let ok = await Task.detached { () -> Bool in
+        let state = await Task.detached { () -> HomeDNS? in
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-            guard fd >= 0 else { return false }
+            guard fd >= 0 else { return nil }
             defer { Darwin.close(fd) }
             var address = sockaddr_un()
             address.sun_family = sa_family_t(AF_UNIX)
             let size = MemoryLayout<sockaddr_un>.size
             address.sun_len = UInt8(size)
-            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return false }
+            guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
             withUnsafeMutableBytes(of: &address.sun_path) { bytes in
                 bytes.copyBytes(from: path.utf8)
             }
@@ -97,12 +110,14 @@ final class HomeRelay {
             }
             var one: Int32 = 1
             guard result == 0, setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4) == 0,
-                  Darwin.send(fd, "?\n", 2, 0) == 2 else { return false }
+                  Darwin.send(fd, "?\n", 2, 0) == 2 else { return nil }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             var byte: UInt8 = 0
-            return poll(&descriptor, 1, 4000) > 0 && Darwin.recv(fd, &byte, 1, 0) == 1 && byte == 43
+            guard poll(&descriptor, 1, 4000) > 0, Darwin.recv(fd, &byte, 1, 0) == 1 else { return nil }
+            return HomeDNS(rawValue: byte)
         }.value
-        if !ok { throw TunnelError.message("The home Mac didn’t accept SSH forwarding. Check Remote Login.") }
+        guard let state else { throw TunnelError.message("The home Mac didn’t accept SSH forwarding. Check Remote Login.") }
+        return state
     }
 
     func stop() {
@@ -122,11 +137,117 @@ final class HomeRelay {
     // Resolve on the home Mac and dial the exact checked IP. Never let a
     // public name (including a rebinding name) reach private home services.
     static let helper = #"""
-import asyncio, ipaddress, os, socket, sys
+import asyncio, concurrent.futures, ipaddress, os, socket, sys
 path = sys.argv[1]
 
+repair_node = None
+repair_program = r'''\#(dnsRepair)'''
+
+class DNSMonitor:
+    def __init__(self):
+        self.state = b'?'
+        self.pending = None
+        self.next_check = 0
+        self.next_repair = 0
+        self.closing = False
+        # A wave of stuck browser requests can occupy the default executor.
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
+        self.retry_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+    async def healthy(self):
+        def lookup(name):
+            try:
+                answers = socket.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+                return any(ipaddress.ip_address(a[4][0]).is_global for a in answers)
+            except OSError:
+                return False
+        loop = asyncio.get_running_loop()
+        checks = [loop.run_in_executor(self.pool, lookup, name)
+                  for name in ('www.apple.com.', 'www.wikipedia.org.')]
+        done, pending = await asyncio.wait(checks, timeout=2)
+        for future in pending:
+            future.cancel()
+        return any(f.result() for f in done)
+
+    async def check(self):
+        loop = asyncio.get_running_loop()
+        if self.state == b'!' or self.closing:
+            return False
+        if await self.healthy():
+            self.state = b'+'
+            return False
+        self.state = b'?'
+        await asyncio.sleep(0.5)
+        if await self.healthy():
+            self.state = b'+'
+            return False
+        self.state = b'-'
+        if not repair_node or self.closing or loop.time() < self.next_repair:
+            return False
+        self.next_repair = loop.time() + 60
+        self.state = b'~'
+        try:
+            worker = await asyncio.create_subprocess_exec(
+                '/usr/bin/python3', '-I', '-c', repair_program, repair_node,
+                start_new_session=True, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            result = await worker.wait()
+        except OSError:
+            result = 1
+        if result not in (0, 1):
+            self.state = b'!'
+            return False
+        ok = result == 0 and await self.healthy()
+        self.state = b'+' if ok else b'-'
+        return ok
+
+    async def request(self):
+        if self.pending is not None and not self.pending.done():
+            return await asyncio.shield(self.pending)
+        now = asyncio.get_running_loop().time()
+        if self.closing or now < self.next_check:
+            return False
+        # Recheck soon after startup if the first actual destination stalls.
+        self.next_check = now + (2 if self.pending is None else 10)
+        self.pending = asyncio.create_task(self.check())
+        return await asyncio.shield(self.pending)
+
+    async def monitor(self):
+        while not self.closing:
+            await self.request()
+            for _ in range(8):
+                await asyncio.sleep(15)
+                if self.state != b'+':
+                    break
+
+dns = DNSMonitor()
+
+async def resolve(name):
+    loop = asyncio.get_running_loop()
+    async def addresses():
+        return await loop.getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+    # Only retry DNS before any server connection is established. Cancelling
+    # one browser request must not cancel other clients' shared recovery.
+    first = asyncio.create_task(addresses())
+    try:
+        done, _ = await asyncio.wait([first], timeout=2)
+        if done:
+            try:
+                return first.result()
+            except socket.gaierror:
+                pass
+        if await dns.request():
+            # Stalled calls may still be occupying all default worker threads.
+            return await loop.run_in_executor(dns.retry_pool, socket.getaddrinfo,
+                                              name, 443, 0, socket.SOCK_STREAM)
+        return await asyncio.wait_for(first, 4)
+    finally:
+        if first.done() and not first.cancelled():
+            first.exception()
+        first.cancel()
+
 async def connect(name):
-    addresses = await asyncio.get_running_loop().getaddrinfo(name, 443, type=socket.SOCK_STREAM)
+    addresses = await resolve(name)
     for family, _, _, _, target in addresses:
         ip = ipaddress.ip_address(target[0])
         if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local:
@@ -155,13 +276,13 @@ async def serve(reader, writer):
     try:
         line = await asyncio.wait_for(reader.readline(), 5)
         if line == b'?\n':
-            writer.write(b'+')
+            writer.write(dns.state)
             await writer.drain()
             return
         name = line.rstrip(b'\n').decode('ascii')
         if len(name) > 253 or '.' not in name or not all(c.isalnum() or c in '.-' for c in name):
             return
-        upstream, remote = await asyncio.wait_for(connect(name + '.'), 7)
+        upstream, remote = await asyncio.wait_for(connect(name + '.'), 22)
         writer.write(b'+')
         await writer.drain()
         tasks = [asyncio.create_task(copy(reader, remote)), asyncio.create_task(copy(upstream, writer))]
@@ -184,9 +305,24 @@ async def main():
         server = await asyncio.start_unix_server(serve, path=path, limit=1024)
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
-        loop.add_reader(0, done.set)
+        authorization = bytearray()
+        def control():
+            global repair_node
+            data = os.read(0, 256)
+            authorization.extend(data)
+            if not data or repair_node or len(authorization) > 129:
+                dns.closing = True
+                done.set()
+            elif authorization.endswith(b'\n'):
+                repair_node = authorization[:-1].decode('ascii')
+        loop.add_reader(0, control)
+        monitor = asyncio.create_task(dns.monitor())
         print('ready')
         await done.wait()
+        dns.closing = True
+        monitor.cancel()
+        dns.pool.shutdown(wait=False)
+        dns.retry_pool.shutdown(wait=False)
         loop.remove_reader(0)
         server.close()
         await server.wait_closed()

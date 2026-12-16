@@ -185,7 +185,7 @@ struct Panel: View {
                     Text("HomeTunnel").font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
                     HStack(spacing: 6) {
                         Text(model.title).font(.body.weight(.medium))
-                        if model.busy || model.reconnecting { ProgressView().controlSize(.mini).tint(ink).accessibilityHidden(true) }
+                        if model.busy || model.reconnecting || model.checkingHomeDNS { ProgressView().controlSize(.mini).tint(ink).accessibilityHidden(true) }
                     }
                     if model.mayGoDirect {
                         Text("Traffic may go direct").font(.caption)

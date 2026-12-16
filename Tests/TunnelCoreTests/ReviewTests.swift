@@ -39,6 +39,7 @@ private actor ReviewProvider: RoutingClient {
 }
 
 private actor ReviewSmart: SmartRoutingService {
+    var homeDNS = HomeDNS.ready
     var isUp = false
     var stale = false
     var failures = 0

@@ -130,6 +130,9 @@ private final class ProxyFixture {
 }
 
 private actor FakeSmart: SmartRoutingService {
+    var homeDNS = HomeDNS.ready
+    var repairNode: String?
+    func report(_ state: HomeDNS) { homeDNS = state }
     var started: [Provider] = []
     var stopped = 0
     var healthy = false
@@ -137,6 +140,7 @@ private actor FakeSmart: SmartRoutingService {
     func failOnce() { failNext = true }
     func recover() {}
     func start(destination: SmartDestination, user: String) throws {
+        repairNode = destination.dnsRepairNode
         started.append(destination.provider)
         if failNext {
             failNext = false
@@ -148,6 +152,39 @@ private actor FakeSmart: SmartRoutingService {
     func countIfHealthy() -> Int? { healthy ? 3 : nil }
     func clearCache() {}
     func drop() { healthy = false }
+}
+
+@Test @MainActor func homeDNSIsOptInAndKeepsTheProxyDuringRecovery() async throws {
+    let suite = "HomeDNS.\(UUID())"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let ts = FakeProvider("home")
+    let router = Routing(tailscale: ts, netBird: FakeProvider("nb"), check: { $0 == nil })
+    let smart = FakeSmart()
+    let model = TunnelModel(defaults: defaults, smart: smart, makeRouter: { _ in router })
+    model.chooseMode(.smart)
+    await model.refresh()
+    #expect(!model.repairsHomeDNS)
+    model.setHomeDNSRepair(true)
+    #expect(defaults.string(forKey: "dnsRepairNode") == "home")
+    model.toggle()
+    for _ in 0..<250 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(await smart.repairNode == "home")
+    for state in [HomeDNS.checking, .repairing, .unavailable, .restoreFailed, .ready] {
+        await smart.report(state)
+        await model.refresh()
+        #expect(model.homeDNS == state)
+        #expect(model.active && model.routeVerified && model.canToggle && !model.reconnecting)
+        #expect(model.interrupted == (state != .ready))
+        #expect((model.issue != nil) == (state == .unavailable || state == .restoreFailed))
+    }
+    #expect(await smart.stopped == 0)
+    #expect(await ts.changes.isEmpty)
+    try await model.stop()
+    defaults.set("other", forKey: "node")
+    let replacement = TunnelModel(defaults: defaults, smart: smart, makeRouter: { _ in router })
+    #expect(!replacement.repairsHomeDNS)
+    try await replacement.stop()
 }
 
 @Test @MainActor func smartModeNeverChangesExitsAndStopsOnLinkLoss() async throws {

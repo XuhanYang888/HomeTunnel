@@ -10,6 +10,7 @@ public struct SmartDestination: Sendable {
     public let status: Status
     let address: String
     let alias: String?
+    public var dnsRepairNode: String?
 }
 
 public protocol SmartRoutingService: Sendable {
@@ -17,6 +18,7 @@ public protocol SmartRoutingService: Sendable {
     func stop() async throws
     func recover() async throws
     func countIfHealthy() async -> Int?
+    var homeDNS: HomeDNS { get async }
     func clearCache() async
 }
 
@@ -27,6 +29,7 @@ public actor SmartRouting: SmartRoutingService {
     private let makeProxy: (String) throws -> SmartProxy
     private var proxy: SmartProxy?
     private var relay: HomeRelay?
+    public private(set) var homeDNS = HomeDNS.ready
     private var nextProbe = ContinuousClock.now
     // Actors can reenter while an SSH or proxy operation is suspended.
     // Keep lifecycle writes ordered for the entire asynchronous transaction.
@@ -72,10 +75,10 @@ public actor SmartRouting: SmartRoutingService {
         let link = HomeRelay()
         do {
             try await link.start(address: destination.address, user: user, alias: destination.alias)
-            try await link.verifyForward()
+            homeDNS = try await link.verifyForward()
             try Task.checkCancellation()
             let listener = try makeProxy(link.socket)
-            nextProbe = .now + .seconds(30)
+            nextProbe = .now
             relay = link
             proxy = listener
             let port = try await listener.start()
@@ -83,6 +86,7 @@ public actor SmartRouting: SmartRoutingService {
             guard link.running else { throw TunnelError.message("The home SSH session ended.") }
             try await settings.enable(port: port)
             try Task.checkCancellation()
+            if let node = destination.dnsRepairNode { try link.allowDNSRepair(node: node) }
         } catch {
             if relay == nil { link.stop() }
             try await Task { try await restore() }.value
@@ -102,6 +106,7 @@ public actor SmartRouting: SmartRoutingService {
         proxy = nil
         relay?.stop()
         relay = nil
+        homeDNS = .ready
     }
 
     public func countIfHealthy() async -> Int? {
@@ -109,9 +114,10 @@ public actor SmartRouting: SmartRoutingService {
               await SystemRoute.matches(nil), proxy.status.listening else { return nil }
         // A sleeping Mac can retain a live SSH process with a dead forward.
         if ContinuousClock.now >= nextProbe {
-            do { try await relay.verifyForward() } catch { return nil }
-            guard self.relay === relay, relay.running else { return nil }
-            nextProbe = .now + .seconds(30)
+            guard let state = try? await relay.verifyForward(),
+                  self.relay === relay, relay.running else { return nil }
+            homeDNS = state
+            nextProbe = .now + .seconds(2)
         }
         guard !changing, self.proxy === proxy, self.relay === relay else { return nil }
         return proxy.status.count
