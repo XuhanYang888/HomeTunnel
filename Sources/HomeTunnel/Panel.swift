@@ -12,6 +12,11 @@ enum PanelLayout {
 struct Panel: View {
     @ObservedObject var model: TunnelModel
     let settings: () -> Void
+
+    private func openSection(_ section: SettingsSection) {
+        model.preferences.section = section
+        settings()
+    }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -30,7 +35,7 @@ struct Panel: View {
                     if model.proxyError != nil || model.disconnectPending {
                         Button("Retry") { model.retry() }.disabled(model.busy)
                     } else if model.issue == nil || model.gatewayAlert != nil {
-                        Button("Settings…", action: settings)
+                        Button("Settings…") { openSection(model.automationWarning != nil ? .autoConnect : .connection) }
                     } else if model.needsExitSetup {
                         Link("Set Up", destination: TunnelModel.netBirdPeers)
                     } else if model.failure != nil || model.otherNode || model.status?.nodes.isEmpty == true {
@@ -63,7 +68,7 @@ struct Panel: View {
                             .accessibilityLabel(node.online && model.latency != nil ? "Latency" : "Device status")
                             .accessibilityValue(detailText)
                     } else if model.status != nil && model.status?.nodes.isEmpty == false && !model.active {
-                        Button("Choose…", action: settings).buttonStyle(.link).frame(minHeight: 28)
+                        Button("Choose…") { openSection(.connection) }.buttonStyle(.link).frame(minHeight: 28)
                     } else {
                         Text(model.status == nil && model.failure == nil ? "Checking…" : "Unavailable")
                             .foregroundStyle(detail)
@@ -119,6 +124,16 @@ struct Panel: View {
                         }
                     }
                     .frame(minHeight: 38)
+                } else {
+                    HStack(spacing: 10) {
+                        symbol("network")
+                        Text(model.active ? "IPv4 route" : "Default mode")
+                        Spacer()
+                        Text(model.active ? (model.routeVerified ? "Verified" : "Unverified") : model.mode.rawValue)
+                            .foregroundStyle(detail)
+                    }
+                    .padding(.trailing, 8).frame(minHeight: 38)
+                    .accessibilityElement(children: .combine)
                 }
                 HStack(spacing: 10) {
                     symbol(model.awake ? "cup.and.saucer.fill" : "cup.and.saucer")
@@ -151,6 +166,8 @@ struct Panel: View {
                 }
                 .keyboardShortcut(",")
                 Spacer()
+                Button("Diagnostics…") { openSection(.diagnostics) }
+                Spacer()
                 Button { NSApp.terminate(nil) } label: { Text("Quit") }
                     .keyboardShortcut("q")
                     .help(model.mode == .smart ? "Quit HomeTunnel and stop Smart Routing and Keep Awake" : "Quit HomeTunnel, stop Keep Awake and leave routing unchanged")
@@ -172,8 +189,6 @@ struct Panel: View {
     private var header: some View {
         let connected = model.active && !model.interrupted && !model.busy && !model.reconnecting && !model.disconnectPending
         let dark = connected || scheme == .dark
-        let switchColor: Color = connected ? .green : .orange
-        let requested = model.reconnecting || (model.switching ?? model.active)
         let ink: Color = dark ? .white : Color(red: 0.06, green: 0.16, blue: 0.30)
         return ZStack(alignment: .top) {
             Landscape(night: false)
@@ -194,31 +209,14 @@ struct Panel: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(ink)
                 Spacer()
-                Toggle("Route internet through home", isOn: Binding(get: { requested }, set: { value in
-                    if value != requested { model.toggle() }
-                }))
-                    .toggleStyle(.switch).labelsHidden().controlSize(.regular)
-                    .tint(switchColor)
-                    // AppKit desaturates a switch before the menu becomes key.
-                    // Keep the on track legible while preserving native keyboard and drag handling.
-                    .background {
-                        if requested {
-                            Capsule().fill(switchColor).padding(1).allowsHitTesting(false)
-                        }
-                    }
-                    .frame(height: 44)
-                    .contentShape(Rectangle())
-                    .disabled(!model.canToggle && model.switching != true)
-                    .help(model.switching == true || model.reconnecting ? "Cancel connection" : (model.mode == .smart ?
-                        "Toggle Smart Routing for HTTPS connections" : (model.active ? "Stop routing through home" : "Route internet through home")))
-                    .accessibilityLabel(model.mode == .smart ? "Smart Routing" : "Route internet through home")
-                    .accessibilityValue(model.mayGoDirect ? "\(model.title). Traffic may go direct." : model.title)
-                    .accessibilityHint(model.switching == true || model.reconnecting ? "Cancels the connection attempt." :
-                        (model.mode == .smart ? "Tries home when a direct HTTPS connection fails." : "Changes the internet route for this Mac."))
             }
             .padding(.horizontal, 16).padding(.top, 14)
         }
-        .frame(height: 144)
+        .frame(height: 180)
+        .overlay(alignment: .bottom) {
+            RouteControl(model: model)
+                .padding(.horizontal, 12).padding(.bottom, 12)
+        }
         .clipShape(artworkShape)
     }
 
@@ -228,6 +226,91 @@ struct Panel: View {
             return AnyShape(ConcentricRectangle(corners: .concentric, isUniform: true))
         }
         return AnyShape(RoundedRectangle(cornerRadius: PanelLayout.fallbackRadius, style: .continuous))
+    }
+}
+
+private struct RouteControl: View {
+    @ObservedObject var model: TunnelModel
+    @Namespace private var highlight
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(MenuRoute.allCases, id: \.self) { route in
+                let selected = model.menuRoute == route
+                let enabled = model.canSelectRoute(route)
+                Button {
+                    model.selectRoute(route)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: icon(route)).imageScale(.small)
+                        Text(route.rawValue)
+                    }
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(selected ? Color.black : Color.white)
+                    .frame(maxWidth: .infinity, minHeight: 30)
+                    .background {
+                        if selected {
+                            Capsule().fill(.white).matchedGeometryEffect(id: "mode", in: highlight)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(!selected && !enabled)
+                .help(hint(route))
+                .accessibilityLabel(route.rawValue)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint(hint(route))
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: model.menuRoute)
+        .padding(4)
+        .modifier(RouteMaterial(opaque: reduceTransparency || contrast == .increased))
+        .environment(\.colorScheme, .dark)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Routing mode")
+    }
+
+    private func icon(_ route: MenuRoute) -> String {
+        switch route {
+        case .off: "power"
+        case .full: "house.fill"
+        case .smart: "arrow.triangle.branch"
+        }
+    }
+
+    private func hint(_ route: MenuRoute) -> String {
+        switch route {
+        case .off: "Stop routing through home or cancel a connection."
+        case .full: "Use the home exit for internet traffic."
+        case .smart: "Try home for slow or failed HTTPS connections."
+        }
+    }
+}
+
+private struct RouteMaterial: ViewModifier {
+    let opaque: Bool
+
+    // AppKit bitmap caching cannot composite a live glass layer.
+    private var bitmapPreview: Bool {
+        #if DEBUG
+        CommandLine.arguments.contains("--preview")
+        #else
+        false
+        #endif
+    }
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if opaque || bitmapPreview {
+            content.background(.black, in: Capsule())
+        } else if #available(macOS 26.0, *) {
+            content.glassEffect(.regular.tint(.black.opacity(0.26)), in: .capsule)
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
     }
 }
 

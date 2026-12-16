@@ -2,6 +2,34 @@ import AppKit
 import Network
 import TunnelCore
 
+enum MenuRoute: String, CaseIterable {
+    case off = "Off", full = "Full", smart = "Smart"
+
+    var mode: RoutingMode? {
+        switch self {
+        case .off: nil
+        case .full: .full
+        case .smart: .smart
+        }
+    }
+}
+
+struct RepairEvent: Identifiable {
+    enum Action: String {
+        case reconnecting = "Reconnecting"
+        case reconnected = "Connection restored"
+        case backup = "Switched to NetBird backup"
+        case proxy = "Wi-Fi proxy restored"
+        case dns = "Home DNS repaired"
+        case unresolved = "Home DNS still unavailable"
+        case restoreFailed = "Check home DNS settings"
+        case localDNS = "Provider DNS recovered"
+    }
+    let id = UUID()
+    let date = Date()
+    let action: Action
+}
+
 @MainActor
 final class TunnelModel: ObservableObject {
     @Published private(set) var status: Status?
@@ -29,7 +57,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func setHomeDNSRepair(_ enabled: Bool) {
-        guard !configurationLocked, mode == .smart, provider == .tailscale, let homeID else { return }
+        guard !configurationLocked, provider == .tailscale, let homeID else { return }
         dnsRepairNode = enabled ? homeID : nil
         defaults.set(dnsRepairNode, forKey: "dnsRepairNode")
     }
@@ -84,7 +112,10 @@ final class TunnelModel: ObservableObject {
 
     private func retryLater(_ origin: Origin) {
         guard !stopping, retryTask == nil else { return }
-        if !reconnecting { recoveryOrigin = origin }
+        if !reconnecting {
+            record(.reconnecting)
+            recoveryOrigin = origin
+        }
         guard !sleeping else { return }
         let delays = [2, 5, 10, 20, 30]
         let delay = delays[retryIndex]
@@ -95,6 +126,50 @@ final class TunnelModel: ObservableObject {
             retryTask = nil
             schedule()
         }
+    }
+
+    @Published private(set) var history: [RepairEvent] = []
+    private var lastRepairID: UUID?
+    private func record(_ action: RepairEvent.Action) {
+        history.insert(RepairEvent(action: action), at: 0)
+        if history.count > 20 { history.removeLast() }
+    }
+
+    func clearHistory() { history.removeAll() }
+
+    private func observeRepair(_ report: DNSRepairReport?) {
+        guard let report, report.id != lastRepairID else { return }
+        lastRepairID = report.id
+        switch report.outcome {
+        case .recovered: record(.dns)
+        case .unresolved: record(.unresolved)
+        case .restoreFailed: record(.restoreFailed)
+        }
+    }
+
+    @Published private(set) var networkRevision = 0
+    var canTestWebsite: Bool {
+        !sleeping && !stopping && !busy && !reconnecting && !disconnectPending &&
+            !otherNode && proxyError == nil && (!active || routeVerified)
+    }
+
+    func testWebsite(_ site: Website) async throws -> [Website.Response] {
+        let unavailable = TunnelError.message("Check your connection and test again.")
+        guard canTestWebsite else { throw unavailable }
+        let version = revision
+        let network = networkRevision
+        let route = menuRoute
+        let result: [Website.Response]
+        if route == .smart {
+            result = try await smart.compareWebsite(site)
+        } else if route == .full {
+            guard let local = status?.localAddress else { throw unavailable }
+            result = try await site.checkCurrentRoute(tunnelAddress: local)
+        } else {
+            result = try await site.checkCurrentRoute(tunnelAddress: nil)
+        }
+        guard version == revision, network == networkRevision, menuRoute == route, canTestWebsite else { throw unavailable }
+        return result
     }
 
     private var transition: Task<Void, Never>?
@@ -260,7 +335,36 @@ final class TunnelModel: ObservableObject {
     var interrupted: Bool { active && (!routeVerified || homeDNS != .ready || ipv6Warning || node?.online != true || dnsError != nil || proxyError != nil) }
     var otherNode: Bool { status?.activeID != nil && (mode == .smart || !active) }
     var busy: Bool { switching != nil }
+    @Published private var pendingMode: RoutingMode?
+    var menuRoute: MenuRoute {
+        if let pendingMode { return pendingMode == .full ? .full : .smart }
+        guard switching ?? (active || reconnecting) else { return .off }
+        return mode == .full ? .full : .smart
+    }
+
+    func canSelectRoute(_ target: MenuRoute) -> Bool {
+        guard !sleeping, !stopping, target != menuRoute else { return false }
+        if target == .off { return pendingMode != nil || switching == true || canToggle }
+        return canRoute && !reconnecting && !otherNode && !cleanupPending && proxyError == nil
+            && dnsError == nil && status != nil
+    }
+
+    func selectRoute(_ target: MenuRoute) {
+        guard canSelectRoute(target) else { return }
+        guard let next = target.mode else { toggle(); return }
+        if active {
+            // Manual Off suppresses the Wi-Fi rule while we release the old
+            // route. Only the successful release may start its replacement.
+            toggle()
+            if switching == false { pendingMode = next }
+        } else {
+            chooseMode(next)
+            toggle()
+        }
+    }
+
     var canToggle: Bool {
+        if pendingMode != nil { return true }
         if let release { return release.followsWiFi && active && !busy && !sleeping }
         return canRoute || (reconnecting && !busy && !sleeping)
     }
@@ -307,9 +411,10 @@ final class TunnelModel: ObservableObject {
         if node?.online != true && !onDemand { return backupID == nil ? "Your home device is offline." : "Tailscale is offline. Turn on routing to try NetBird." }
         return nil
     }
-    var mayGoDirect: Bool { mode == .full && (reconnecting || busy || interrupted || disconnectPending) }
+    var mayGoDirect: Bool { pendingMode != nil || mode == .full && (reconnecting || busy || interrupted || disconnectPending) }
 
     var title: String {
+        if pendingMode != nil { return "Switching…" }
         if disconnectPending && !busy { return "Disconnect pending" }
         if reconnecting { return "Reconnecting…" }
         if let switching { return switching ? "Connecting…" : "Disconnecting…" }
@@ -373,6 +478,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func willSleep() {
+        networkRevision &+= 1
         sleeping = true
         pathInterrupted = true
         retryTask?.cancel()
@@ -413,6 +519,7 @@ final class TunnelModel: ObservableObject {
     }
 
     func networkChanged() {
+        networkRevision &+= 1
         networkChange?.cancel()
         if smartConnected { Task { await smart.clearCache() } }
         clearIP()
@@ -486,6 +593,7 @@ final class TunnelModel: ObservableObject {
             let latest = try await service.client(provider).status()
             let count = smartConnected ? await smart.countIfHealthy() : nil
             let homeState = count == nil ? HomeDNS.ready : await smart.homeDNS
+            let repair = smartConnected ? await smart.lastRepair : nil
             let verified = mode == .smart ? count != nil && !cleanupPending : await service.verified(latest)
             guard version == revision, !Task.isCancelled else { return }
             let split = mode == .full && verified && latest.activeID == homeID
@@ -495,6 +603,8 @@ final class TunnelModel: ObservableObject {
             do { try await service.refreshDNS(provider, status: latest, verified: verified) }
             catch { warning = error.localizedDescription }
             guard version == revision, !Task.isCancelled else { return }
+            observeRepair(repair)
+            if dnsError != nil && warning == nil { record(.localDNS) }
             if dnsError != warning { dnsError = warning }
             if homeDNS != homeState { homeDNS = homeState }
             if let count, count != homeConnections { homeConnections = count }
@@ -560,7 +670,7 @@ final class TunnelModel: ObservableObject {
             if smartConnected && commandError == nil { change(to: false) }
             policy.invalidateSample()
         }
-        if open && !busy { measure() }
+        if (open || (settingsOpen && preferences.section == .diagnostics)) && !busy { measure() }
     }
 
     private func requestRelease(followsWiFi: Bool = false) {
@@ -621,7 +731,7 @@ final class TunnelModel: ObservableObject {
             return
         }
         if active && routeVerified && node?.online == true {
-            if reconnecting { commandError = nil; cancelRecovery() }
+            if reconnecting { record(.reconnected); commandError = nil; cancelRecovery() }
             return
         }
         guard let origin = recoveryOrigin ?? routeOrigin else { return }
@@ -680,6 +790,7 @@ final class TunnelModel: ObservableObject {
         ipv6Warning = false
         provider = next
         usingBackup = backup
+        if backup { record(.backup) }
         if mode == .full { defaults.set(backup, forKey: "usingBackup") }
         homeID = defaults.string(forKey: Self.nodeKey(next))
         status = nil
@@ -745,6 +856,8 @@ final class TunnelModel: ObservableObject {
     }
 
     func toggle() {
+        // Cancelling a handoff must still finish removing the old route.
+        if pendingMode != nil { pendingMode = nil; return }
         resumeSmart = false
         guard canToggle || switching == true else { schedule(); return }
         if automatic && (onWiFi || reconnecting) { policy.manualChange(on: currentSSID) }
@@ -787,6 +900,7 @@ final class TunnelModel: ObservableObject {
             defer {
                 if enabled && switching == true && gatewayAlert == nil && (reconnecting || origin == .automatic) {
                     if active && routeVerified && routeOrigin != nil && !Task.isCancelled {
+                        if reconnecting { record(.reconnected) }
                         cancelRecovery()
                     } else {
                         retryLater(origin)
@@ -804,6 +918,15 @@ final class TunnelModel: ObservableObject {
                 }
                 switching = nil
                 transition = nil
+                if !enabled, let next = pendingMode {
+                    pendingMode = nil
+                    if !Task.isCancelled, !sleeping, !stopping, !cleanupPending, !otherNode,
+                       !configurationLocked, commandError == nil, dnsError == nil,
+                       proxyError == nil, gatewayAlert == nil, homeID != nil {
+                        chooseMode(next)
+                        change(to: true)
+                    }
+                }
                 schedule()
             }
             if mode == .smart {
@@ -861,7 +984,7 @@ final class TunnelModel: ObservableObject {
             guard enabled else { commandError = afterStop; return }
             let primary = backupReady ? defaults.string(forKey: "node") : nil
             var destination = try await router.smartDestination(provider, id: id, backupID: backupID,
-                                                                  trustedPrimary: primary)
+                                                                  trustedPrimary: primary, profile: status?.profileID)
             if repairsHomeDNS { destination.dnsRepairNode = dnsRepairNode }
             try Task.checkCancellation()
             try await smart.start(destination: destination, user: sshUser)
@@ -892,6 +1015,7 @@ final class TunnelModel: ObservableObject {
     }
 
     private func clearSmart() {
+        if cleanupPending { record(.proxy) }
         cleanupPending = false
         cleanupDelay = 1
         proxyError = nil

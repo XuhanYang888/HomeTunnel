@@ -432,3 +432,47 @@ func retriesOnlyClientHelloWhenDirectClosesOrStalls(stall: Bool) async throws {
         #expect(server.waitingForData())
     }
 }
+
+@Test func websiteDiagnosticsOnlyAcceptPublicHostnames() {
+    let domains = LocalDomains(["office.example.com"])
+    #expect(Website(" EXAMPLE.com. ", domains: domains)?.host == "example.com")
+    for invalid in ["localhost", "home.lan", "host.ts.net", "127.0.0.1", "[::1]", "example.com:443",
+                    "name.office.example.com", "example.com/x", "https://example.com", "name@site.com",
+                    "example.com\r\nurl = x", "a..com", "one.two?query", "-a.org", "0x7f.0x01",
+                    "a.local", "*.org", "name.com\""] {
+        #expect(Website(invalid, domains: domains) == nil)
+    }
+    #expect(Website("example.com", domains: LocalDomains(nil)) == nil)
+}
+
+@Test func websiteResponseSeparatesHTTPStatusFromNetworkFailure() {
+    let redirect = Website.Response(path: .home, data: Data("301 0.12499".utf8))
+    #expect(redirect.code == 301 && redirect.milliseconds == 125)
+    #expect(Website.Response(path: .direct, data: Data("403 1.5".utf8)).code == 403)
+    for output in ["", "000 12.0", "200 nan", "502 inf", "200 -0.01", "200 1.2 extra"] {
+        #expect(Website.Response(path: .home, data: Data(output.utf8)).code == nil)
+    }
+}
+
+@Test func websiteHomeProbeCannotFallBackToDirectOrUseAnotherHost() async throws {
+    try await withListener { server, path in
+        let proxy = try SmartProxy(socket: path, testHost: "media.example.com", domainReader: { LocalDomains([]) }) { _ in
+            Issue.record("Home test attempted a direct connection")
+            return .unix(path: path)
+        }
+        let port = try await proxy.start()
+        defer { proxy.stop() }
+        let other = try TestSocket()
+        try other.connectToProxy(port)
+        try other.write("CONNECT other.example.com:443 HTTP/1.1\r\n\r\n")
+        try other.receive("HTTP/1.1 403 ")
+        let browser = try TestSocket()
+        try browser.connectToProxy(port)
+        try browser.write(connectRequest)
+        let upstream = try server.nextConnection()
+        try upstream.receive("media.example.com\n")
+        try upstream.write("-")
+        try browser.receive("HTTP/1.1 502 ")
+        #expect(proxy.status.count == 0)
+    }
+}

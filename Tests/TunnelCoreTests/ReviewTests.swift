@@ -40,6 +40,10 @@ private actor ReviewProvider: RoutingClient {
 
 private actor ReviewSmart: SmartRoutingService {
     var homeDNS = HomeDNS.ready
+    var lastRepair: DNSRepairReport?
+    func repaired(_ outcome: DNSRepairReport.Outcome) {
+        lastRepair = DNSRepairReport(outcome: outcome)
+    }
     var isUp = false
     var stale = false
     var failures = 0
@@ -371,4 +375,112 @@ private actor ReviewSmart: SmartRoutingService {
     }
     try files.removeItem(at: target)
     #expect(throws: TunnelError.self) { try CommandOutput.checkedExecutable(link) }
+}
+
+@Test @MainActor func menuSwitchesModesAndRemembersLastChoiceAcrossOff() async throws {
+    let f = ReviewFixture(automatic: false)
+    try await f.observe()
+    #expect(f.model.menuRoute == .off)
+    f.model.selectRoute(.smart)
+    try await f.observe()
+    #expect(f.model.menuRoute == .smart && f.model.active)
+    #expect(await f.p.writes.isEmpty)
+    f.model.selectRoute(.smart)
+    #expect(!f.model.busy)
+    f.model.selectRoute(.full)
+    #expect(f.model.menuRoute == .full && f.model.busy)
+    try await f.observe()
+    #expect(f.model.active && f.model.routeVerified && f.model.mode == .full)
+    #expect(await !f.smart.isUp)
+    f.model.selectRoute(.smart)
+    try await f.observe()
+    #expect(await f.smart.count == 2)
+    #expect(await f.p.writes == [true, false])
+    #expect(f.model.menuRoute == .smart && f.model.routeVerified)
+    f.model.selectRoute(.off)
+    try await f.observe()
+    #expect(f.model.menuRoute == .off && !f.model.active)
+    #expect(f.defaults.string(forKey: "routingMode") == RoutingMode.smart.rawValue)
+    f.model.toggle()
+    try await f.observe()
+    #expect(f.model.menuRoute == .smart && f.model.active)
+    await f.end()
+}
+
+@Test @MainActor func choosingOffDuringHandoffCancelsOnlyTheDestination() async throws {
+    let f = ReviewFixture()
+    try await f.observe()
+    try #require(f.model.active)
+    f.model.selectRoute(.smart)
+    #expect(f.model.menuRoute == .smart && f.model.canSelectRoute(.off))
+    f.model.selectRoute(.off)
+    try await f.observe()
+    try await f.observe()
+    #expect(await f.p.writes == [true, false])
+    #expect(await f.smart.count == 0)
+    #expect(!f.model.active && f.model.menuRoute == .off && !f.model.reconnecting)
+    await f.end()
+}
+
+@Test @MainActor func menuHandoffDoesNotStartSmartAfterUnconfirmedOff() async throws {
+    let f = ReviewFixture()
+    try await f.observe()
+    await f.p.refuseOff()
+    f.model.selectRoute(.smart)
+    try await f.observe()
+    #expect(f.model.disconnectPending && f.model.mode == .full)
+    #expect(await f.smart.count == 0)
+    f.model.retry()
+    try await f.observe()
+    #expect(!f.model.active && f.model.mode == .full)
+    #expect(await f.smart.count == 0)
+    await f.end()
+}
+
+@Test @MainActor func menuHandoffNeverStartsExitOverStaleProxy() async throws {
+    let f = ReviewFixture(mode: .smart)
+    try await f.observe()
+    await f.smart.failCleanup()
+    f.model.selectRoute(.full)
+    try await f.observe()
+    #expect(f.model.proxyError != nil && f.model.mode == .smart)
+    #expect(!f.model.canSelectRoute(.full))
+    f.model.retry()
+    try await f.observe()
+    #expect(await f.p.writes.isEmpty)
+    #expect(!f.model.active && f.model.history.first?.action == .proxy)
+    await f.end()
+}
+
+@Test @MainActor func menuCannotReplaceAnotherExit() async throws {
+    let f = ReviewFixture(automatic: false)
+    await f.p.replaceExit()
+    try await f.observe()
+    for route in MenuRoute.allCases {
+        #expect(!f.model.canSelectRoute(route))
+        f.model.selectRoute(route)
+    }
+    #expect(await f.p.writes.isEmpty)
+    #expect(await f.smart.count == 0)
+    await f.end()
+}
+
+@Test @MainActor func repairHistoryIsBoundedDeduplicatedAndClearable() async throws {
+    let f = ReviewFixture(mode: .smart)
+    try await f.observe()
+    try #require(f.model.active)
+    for _ in 0..<25 {
+        await f.smart.repaired(.recovered)
+        await f.model.refresh()
+    }
+    await f.smart.repaired(.restoreFailed)
+    await f.model.refresh()
+    await f.model.refresh()
+    #expect(f.model.history.count == 20)
+    #expect(f.model.history.first?.action == .restoreFailed)
+    #expect(f.model.history.dropFirst().first?.action == .dns)
+    f.model.clearHistory()
+    await f.model.refresh()
+    #expect(f.model.history.isEmpty)
+    await f.end()
 }

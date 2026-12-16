@@ -10,6 +10,8 @@ final class HomeRelay {
     private let input = Pipe()
     private let output = Pipe()
     private var closed = false
+    private var sequence: UInt8 = 0
+    private(set) var lastRepair: DNSRepairReport?
     var running: Bool { !closed && process.isRunning }
 
     init() {
@@ -93,7 +95,7 @@ final class HomeRelay {
     @discardableResult
     func verifyForward(isolation: isolated (any Actor)? = #isolation) async throws -> HomeDNS {
         let path = socket
-        let state = await Task.detached { () -> HomeDNS? in
+        let response = await Task.detached { () -> [UInt8]? in
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { return nil }
             defer { Darwin.close(fd) }
@@ -112,11 +114,27 @@ final class HomeRelay {
             guard result == 0, setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4) == 0,
                   Darwin.send(fd, "?\n", 2, 0) == 2 else { return nil }
             var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            var byte: UInt8 = 0
-            guard poll(&descriptor, 1, 4000) > 0, Darwin.recv(fd, &byte, 1, 0) == 1 else { return nil }
-            return HomeDNS(rawValue: byte)
+            // Read the state, repair sequence and last result even if SSH
+            // splits the response. Short repairs can finish between polls.
+            var bytes = [UInt8]()
+            let deadline = ContinuousClock.now + .seconds(4)
+            while bytes.count < 3 {
+                var byte: UInt8 = 0
+                let remaining = ContinuousClock.now.duration(to: deadline).components
+                let ms = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+                guard ms > 0, poll(&descriptor, 1, Int32(ms)) > 0,
+                      Darwin.recv(fd, &byte, 1, 0) == 1 else { return nil }
+                bytes.append(byte)
+            }
+            return bytes
         }.value
-        guard let state else { throw TunnelError.message("The home Mac didn’t accept SSH forwarding. Check Remote Login.") }
+        guard let response, let state = HomeDNS(rawValue: response[0]) else {
+            throw TunnelError.message("The home Mac didn’t accept SSH forwarding. Check Remote Login.")
+        }
+        if response[1] != sequence, let outcome = DNSRepairReport.Outcome(rawValue: response[2]) {
+            sequence = response[1]
+            lastRepair = DNSRepairReport(outcome: outcome)
+        }
         return state
     }
 
@@ -149,6 +167,8 @@ class DNSMonitor:
         self.pending = None
         self.next_check = 0
         self.next_repair = 0
+        self.sequence = 0
+        self.outcome = 0
         self.closing = False
         # A wave of stuck browser requests can occupy the default executor.
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=6)
@@ -195,9 +215,13 @@ class DNSMonitor:
         except OSError:
             result = 1
         if result not in (0, 1):
+            self.sequence = (self.sequence + 1) % 256
+            self.outcome = 3
             self.state = b'!'
             return False
         ok = result == 0 and await self.healthy()
+        self.sequence = (self.sequence + 1) % 256
+        self.outcome = 1 if ok else 2
         self.state = b'+' if ok else b'-'
         return ok
 
@@ -276,7 +300,7 @@ async def serve(reader, writer):
     try:
         line = await asyncio.wait_for(reader.readline(), 5)
         if line == b'?\n':
-            writer.write(dns.state)
+            writer.write(dns.state + bytes((dns.sequence, dns.outcome)))
             await writer.drain()
             return
         name = line.rstrip(b'\n').decode('ascii')

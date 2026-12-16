@@ -112,6 +112,11 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         if CommandLine.arguments.contains("--resume-keep-awake") { model.keepAwake(true) }
         updateIcon()
         #if DEBUG
+        if CommandLine.arguments.contains("--capture-ui") {
+            model.preview(active: false)
+            Task { await captureUI() }
+            return
+        }
         if CommandLine.arguments.contains("--check-accessibility") {
             model.preview(active: false)
             Task { await checkAccessibility() }
@@ -340,10 +345,15 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     @objc private func showSettings() {
         setPanelVisible(false)
         if settings == nil {
-            let host = NSHostingView(rootView: SettingsView(model: model, preferences: model.preferences))
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize),
-                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            window.contentView = host
+            let size = SettingsView.size
+            let limit = min(size.height, max(260, (NSScreen.main?.visibleFrame.height ?? 900) - 60))
+            let view = SettingsView(model: model, preferences: model.preferences, heightLimit: limit)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: size.width, height: limit),
+                                  styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                                  backing: .buffered, defer: false)
+            window.toolbarStyle = .unified
+            window.titlebarAppearsTransparent = true
+            window.contentViewController = NSHostingController(rootView: view)
             window.title = "HomeTunnel Settings"
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -356,7 +366,11 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     }
 
     func windowWillClose(_ notification: Notification) {
-        if notification.object as? NSWindow === settings { model.setVisible(false, settings: true) }
+        if notification.object as? NSWindow === settings {
+            model.setVisible(false, settings: true)
+            // Discard the transient hostname and results when Settings closes.
+            settings = nil
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -368,6 +382,29 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
 #if DEBUG
 extension HomeTunnel {
+    private func captureUI() async {
+        do {
+            try await Task.sleep(for: .milliseconds(400))
+            setPanelVisible(true)
+            for (file, active, smart) in [("direct", false, false), ("full", true, false), ("smart", false, true)] {
+                model.preview(active: active)
+                if smart { model.previewSmart() }
+                let window = popover.contentViewController!.view.window!
+                try await captureWindow(window, file: file, dark: active || smart)
+            }
+            showSettings()
+            for section in SettingsSection.allCases {
+                model.preferences.section = section
+                try await captureWindow(settings!, file: section.rawValue, dark: false)
+            }
+            try await captureWindow(settings!, file: "health-dark", dark: true)
+            exit(0)
+        } catch {
+            print("Capture failed", error)
+            exit(1)
+        }
+    }
+
     private func checkAccessibility() async {
         // SwiftUI and AppKit vend different element types. Walk the
         // public accessibility selectors in this test process only.
@@ -405,7 +442,7 @@ extension HomeTunnel {
         setPanelVisible(true)
         try? await Task.sleep(for: .milliseconds(500))
         guard let panel = popover.contentViewController?.view, let window = panel.window else { exit(1) }
-        verify(panel, ["Route internet through home", "Copy public IP", "Keep Awake", "Settings…", "Quit"])
+        verify(panel, ["Off", "Full", "Smart", "Diagnostics…", "Copy public IP", "Keep Awake", "Settings…", "Quit"])
         for enabled in [true, false] {
             guard let toggle = controls(panel)["Keep Awake"]?.first,
                   toggle.accessibilityPerformPress?() == true else { print("Keep Awake action failed"); exit(1) }
@@ -415,7 +452,7 @@ extension HomeTunnel {
         print("Keep Awake switch passed")
         model.previewSmart()
         try? await Task.sleep(for: .milliseconds(250))
-        verify(panel, ["Smart Routing", "TLS replies via home", "Keep Awake", "Settings…", "Quit"])
+        verify(panel, ["Off", "Full", "Smart", "TLS replies via home", "Keep Awake", "Settings…", "Quit"])
         model.preview(active: false)
         try? await Task.sleep(for: .milliseconds(250))
         command(",", code: 43, window: window)
@@ -424,14 +461,27 @@ extension HomeTunnel {
             print("Settings shortcut failed")
             exit(1)
         }
-        verify(form, ["Routing", "Provider", "Home device", "Keep Awake", "Launch at login", "Show public IP address",
-                      "Toggle home routing with Control Option H", "Connect on selected Wi-Fi networks",
-                      "Choose Networks…"])
+        verify(form, ["Keep Awake", "Launch at login", "Show public IP address",
+                      "Toggle home routing with Control Option H"])
+        model.preferences.section = .connection
+        try? await Task.sleep(for: .milliseconds(350))
+        verify(form, ["Routing", "Provider", "Home device"])
         model.previewSmart(dns: .repairing)
+        model.preferences.section = .smart
         try? await Task.sleep(for: .milliseconds(350))
         verify(form, ["Home Mac SSH username", "Automatically repair home DNS"])
-        model.preview(active: false)
+        model.preferences.section = .diagnostics
         try? await Task.sleep(for: .milliseconds(350))
+        verify(form, ["Repair History…", "Website hostname", "Test"])
+        guard controls(form)["Repair History…"]?.first?.accessibilityPerformPress?() == true else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(500))
+        guard let history = settings.attachedSheet?.contentView,
+              controls(history)["Done"]?.first?.accessibilityPerformPress?() == true else { exit(1) }
+        try? await Task.sleep(for: .milliseconds(500))
+        model.preview(active: false)
+        model.preferences.section = .autoConnect
+        try? await Task.sleep(for: .milliseconds(350))
+        verify(form, ["Connect on selected Wi-Fi networks", "Choose Networks…"])
         guard let choose = controls(form)["Choose Networks…"]?.first,
               choose.accessibilityPerformPress?() == true else { print("Choose Networks action failed"); exit(1) }
         try? await Task.sleep(for: .milliseconds(500))
@@ -641,25 +691,31 @@ extension HomeTunnel {
             }
             print("Status item: Settings, outside dismissal and deactivation passed")
         }
-        @MainActor func fitsSettings() -> Bool {
+        let frame = window.frame
+        let size = host.bounds.size
+        // Full-size content includes the system toolbar above the SwiftUI pane.
+        var passed = window.isVisible && size.width == SettingsView.size.width
+            && size.height >= SettingsView.size.height && size.height <= SettingsView.size.height + 60
+        for section in SettingsSection.allCases {
+            model.preferences.section = section
+            try? await Task.sleep(for: .milliseconds(300))
             host.layoutSubtreeIfNeeded()
-            print("Settings bounds:", host.bounds.size, "required:", host.fittingSize)
-            return abs(host.bounds.height - host.fittingSize.height) < 1
-                && window.contentLayoutRect.size == host.bounds.size
+            print("Settings", section.rawValue, host.bounds.size, "required:", host.fittingSize)
+            func overflows(_ view: NSView) -> Bool {
+                if let scroll = view as? NSScrollView, let document = scroll.documentView,
+                   scroll.frame.width > 300, document.frame.height > scroll.contentSize.height + 1 {
+                    return true
+                }
+                return view.subviews.contains { overflows($0) }
+            }
+            if overflows(host) { print("Unexpected Settings scroll", section.rawValue); passed = false }
+            passed = passed && host.bounds.size == size && frame == window.frame
+                && host.fittingSize == size
         }
-        let initial = fitsSettings()
-        let height = host.bounds.height
-        let oldError = model.preferences.error
-        model.preferences.error = "Allow HomeTunnel under Login Items in System Settings."
-        try? await Task.sleep(for: .milliseconds(350))
-        let expanded = fitsSettings() && host.bounds.height > height
-        model.preferences.error = oldError
-        try? await Task.sleep(for: .milliseconds(350))
-        let passed = window.isVisible && initial && expanded && fitsSettings()
-            && host.bounds.height == height
+        model.preferences.section = .connection
         model.previewSetup()
         try? await Task.sleep(for: .milliseconds(350))
-        let setupFits = fitsSettings() && window.screen?.visibleFrame.contains(window.frame) == true
+        let setupFits = host.bounds.size == size && window.screen?.visibleFrame.contains(window.frame) == true
         let compact = NSHostingView(rootView:
             SettingsView(model: model, preferences: model.preferences, heightLimit: 360)
                 .environment(\.controlSize, .large)

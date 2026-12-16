@@ -165,6 +165,7 @@ async def exercise():
     assert isinstance(answers[0], asyncio.CancelledError)
     assert answers[1:] == [['recovered']] * 5
     assert len(calls) == 1 and dns.state == b'+'
+    assert dns.sequence == 1 and dns.outcome == 1
     assert not await dns.request()
     assert not healthy
 asyncio.run(exercise())
@@ -195,7 +196,7 @@ async def exercise():
         reader, writer = await asyncio.open_unix_connection(path)
         writer.write(b'?\n')
         await writer.drain()
-        assert await reader.readexactly(1) == b'+'
+        assert await reader.readexactly(3) == b'+\x00\x00'
         writer.close()
         assert repair_node is None
         os.write(control, b'home-')

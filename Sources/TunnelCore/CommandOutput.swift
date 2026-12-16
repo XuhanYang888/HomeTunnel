@@ -28,7 +28,7 @@ enum CommandOutput {
 
     /// Only for a background dispatch queue, never the Swift cooperative pool.
     static func blockingRead(_ process: Process, failure: String, limit: Int, timeout: Duration) throws -> Data {
-        process.standardInput = FileHandle.nullDevice
+        if process.standardInput == nil { process.standardInput = FileHandle.nullDevice }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice

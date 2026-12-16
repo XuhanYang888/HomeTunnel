@@ -1,6 +1,6 @@
 # HomeTunnel
 
-Route your Mac's internet traffic through a home Mac with one menu bar switch. HomeTunnel controls a Tailscale or NetBird exit node. It runs on the laptop. Both Macs use the official client for the chosen provider. Full Tunnel uses the provider’s exit node. Smart Routing uses SSH to retry individual HTTPS connections through home.
+Route your Mac's internet traffic through a home Mac from the menu bar. HomeTunnel controls a Tailscale or NetBird exit node. It runs on the laptop. Both Macs use the official client for the chosen provider. Full Tunnel uses the provider’s exit node. Smart Routing uses SSH to retry individual HTTPS connections through home.
 
 <p align="center">
   <img src="Docs/Direct.png" width="328" alt="HomeTunnel disconnected in light mode">
@@ -13,36 +13,60 @@ Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routin
 
 1. Install [Tailscale](https://tailscale.com/download/mac) on both Macs and sign in to the same tailnet. Keep the home Mac awake, advertise it as an [exit node](https://tailscale.com/docs/features/exit-nodes?tab=macos), and approve it in the Tailscale admin console.
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
-3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
+3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in **Settings → Connection**. Select **Full** in the menu to route through home.
 
-The [HomeTunnel 1.3.5 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.5/HomeTunnel-1.3.5-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.5/HomeTunnel-1.3.5-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.5-macOS-arm64.zip.sha256` there.
+The [HomeTunnel 1.4.0 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.0/HomeTunnel-1.4.0-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.0/HomeTunnel-1.4.0-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.4.0-macOS-arm64.zip.sha256` there.
 
 When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
 
 ## Using the app
 
+Choose a mode in the menu bar dropdown. On macOS 26 and later, the control uses Liquid Glass over the landscape. Earlier versions use a system material. Reduce Transparency and Increase Contrast use an opaque control.
+
+| Mode | What happens |
+| --- | --- |
+| **Off** | Stops home routing or cancels a connection. Your previous mode stays selected for shortcuts and Auto-Connect. |
+| **Full** | Selects the home exit through your provider. |
+| **Smart** | Keeps the direct route and tries home for slow or failed HTTPS connections. Requires [SSH setup](#smart-routing). |
+
+You can switch directly between Full and Smart. HomeTunnel releases the previous route before starting the next one. Choose Off during a switch to cancel the new connection while cleanup finishes. If the next connection fails, check the warning before retrying. The app does not automatically restore the previous mode.
+
+Use the Settings sidebar to change startup and Keep Awake preferences in **General**, your provider and default mode in **Connection**, SSH and DNS repair in **Smart Routing**, or Wi-Fi rules in **Auto-Connect**. Choose Off before changing the provider, device or SSH settings.
+
 In Full Tunnel, the outline means the selected provider is idle. A filled house means the configured home exit is online and two IPv4 route checks point to its tunnel interface. Option-click the house to toggle directly. Turning it off leaves the provider connected. Quitting leaves a full exit selected, stops Smart Routing, restores any Tailscale DNS preference HomeTunnel changed and releases Keep Awake. Press Escape to dismiss the menu. Command-W closes the menu or Settings.
 
 HomeTunnel remembers the only eligible device by its stable Tailscale ID. Disconnect an active exit before changing providers. HomeTunnel checks for a conflicting route before enabling an exit.
 
-An amber switch means a change is in progress or the route is unverified. **Disconnect pending** means the provider has yet to confirm Off. Keep HomeTunnel open while it retries. If you change accounts or select another exit, check the original provider account yourself.
+A progress indicator appears while the connection changes. Check the status text for verification and recovery warnings. **Disconnect pending** means the provider has yet to confirm Off. Keep HomeTunnel open while it retries. If you change accounts or select another exit, check the original provider account yourself.
 
 HomeTunnel has no kill switch. Traffic can go direct while connecting, switching providers or recovering. In Full Tunnel, the app warns if an IPv6 probe uses a different external interface from the verified IPv4 tunnel. A missing IPv6 route is inconclusive. These probes cannot verify every app, resolver or split route.
 
-In Full Tunnel, the device row measures round-trip time with a Tailscale ping or shows the NetBird peer latency while the menu is visible. Public IPv4 lookup defaults to off unless you saved an explicit preference. Enable **Show public IP address** in Settings and click the address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
+In Full Tunnel, the device row measures round-trip time with a Tailscale ping or shows the NetBird peer latency while the menu or Diagnostics is visible. Public IPv4 lookup defaults to off unless you saved an explicit preference. Enable **Show public IP address** in Settings and click the address to copy it. The address comes from an ephemeral HTTPS request to api.ipify.org while the menu is open. Recent readings can be reused for up to 30 seconds. The app clears the address when routing or the network changes. Turn off **Show public IP address** to disable these requests. A selected exit node and successful ping do not prove that every app is using the same external address.
+
+## Diagnostics
+
+Open **Diagnostics…** from the menu or choose **Diagnostics** in Settings. Check the active provider, home device and latency. Full Tunnel shows IPv4 route verification. Smart Routing checks the SSH forward, local proxy and home DNS. **Repair History…** shows up to 20 recovery events observed since launch, including reconnections, fallback and home DNS repair outcomes. These entries stay in memory, contain no site or device names and clear when you quit.
+
+<p align="center">
+  <img src="Docs/Diagnostics.png" width="640" alt="HomeTunnel Settings sidebar and Diagnostics showing Smart Routing health and a website test field">
+</p>
+
+Enter a public hostname such as example.com and click **Test**. In Smart mode, HomeTunnel checks direct and home connections separately without changing system settings or warming the browsing cache. Off checks only the direct connection. Full checks the current IPv4 exit. The direct test sends the hostname to the local resolver, and the home test sends it through the SSH relay. Both send an HTTPS HEAD request to the site root without browser credentials, cookies or redirects. HomeTunnel discards the field and results when you close Settings.
+
+A response shows the HTTP status and elapsed milliseconds. A redirect, access denial or unsupported HEAD request can still confirm an HTTPS reply. No response means the request failed or timed out. These checks do not test sign-in, scripts or other domains used by the page.
 
 ## Smart Routing
 
 Use this mode to keep normal traffic on Wi-Fi and try home for individual HTTPS connections. A page can use separate hosts for sign-in, pictures and video. HomeTunnel checks each hostname independently. There’s no domain list to maintain.
 
 1. Set up a home device as above. On the home Mac, enable **Remote Login** for your account and make sure `/usr/bin/python3` works. Apple’s Command Line Tools provide Python 3 on the tested Mac.
-2. From your laptop, verify the home Mac’s SSH host key before trusting it. Test key-based login to the device address shown in Full Tunnel settings. Replace `account` and `address` below with the home account name and the provider’s private IPv4 address.
+2. From your laptop, verify the home Mac’s SSH host key before trusting it. Test key-based login to the device address in **Settings → Connection**. Replace `account` and `address` below with the home account name and the provider’s private IPv4 address.
 
    ```sh
    ssh -F /dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -l account address '/usr/bin/python3 --version'
    ```
 
-3. Disconnect any active exit, open **Settings → Routing → Smart Routing**, and check **Home Mac username**. Turn on the menu bar switch. The selected Wi-Fi Auto-Connect rule also works with this mode. Disconnect before changing modes.
+3. Choose **Off**, open **Settings → Smart Routing**, and check **Home Mac username**. Select **Smart** in the menu bar. Auto-Connect also works with this mode.
 
 Smart Routing uses a temporary HTTPS proxy on the laptop’s loopback interface. It needs a direct Wi-Fi connection and permission to change this network service’s proxy settings. It refuses to replace an existing proxy. The home helper uses private Unix sockets and runs for the SSH session. A DNS repair already underway can finish restoring the original preference after SSH closes. No service is installed on the home Mac. Both Tailscale and NetBird can carry SSH. A verified NetBird backup must present the same trusted home key as the Tailscale device when the primary address is available.
 
@@ -58,13 +82,13 @@ After a direct failure and a TLS reply through home, that exact hostname prefers
 
 The helper restricts connections to public addresses on port 443. The proxy rejects unrecognized openings on the home path and closes idle streams after ten minutes.
 
-**Recovery.** Turning the switch off or quitting removes HomeTunnel’s proxy. A separate process watches for an unexpected exit, and launch retries unfinished cleanup. If macOS prevents recovery, check **System Settings → Wi-Fi → Details → Proxies → Secure Web Proxy (HTTPS)**. Disable a stale HomeTunnel entry pointing to `127.0.0.1` only after confirming it belongs to HomeTunnel.
+**Recovery.** Choosing Off or quitting removes HomeTunnel’s proxy. A separate process watches for an unexpected exit, and launch retries unfinished cleanup. If macOS prevents recovery, check **System Settings → Wi-Fi → Details → Proxies → Secure Web Proxy (HTTPS)**. Disable a stale HomeTunnel entry pointing to `127.0.0.1` only after confirming it belongs to HomeTunnel.
 
 ### Automatic home DNS repair
 
 A working SSH connection can coexist with a stalled resolver on the home Mac. Smart Routing checks home DNS at startup, about every two minutes and after slow or failed home lookups. It looks up `www.apple.com` and `www.wikipedia.org` on the home Mac. These checks don't open pages or send browsing history. The menu shows a warning if both names repeatedly fail. Direct traffic can continue while the home path recovers.
 
-To allow a repair, disconnect, select **Smart Routing → Tailscale** in Settings, choose your home device and turn on **Automatically repair home DNS**. Reconnect. Permission is off by default and tied to the selected Tailscale device ID. A trusted NetBird backup can carry the SSH session to the same Mac. This setting doesn't change Full Tunnel or repair NetBird DNS.
+To allow a repair, disconnect, select **Tailscale** and your home device in **Settings → Connection**, then enable **Automatically repair home DNS** under **Smart Routing**. Reconnect. Permission is off by default and tied to the selected Tailscale device ID. A trusted NetBird backup can carry the SSH session to the same Mac. This setting doesn't change Full Tunnel or repair NetBird DNS.
 
 HomeTunnel only refreshes Tailscale DNS if the home profile matches, no exit is selected there, Tailscale DNS is enabled and is the default, both test queries to its forwarder time out or return server errors, and a DNS server on the physical network still answers. The helper uses the official client in `/Applications/Tailscale.app` and the existing SSH login without sudo. A single broken website or a negative DNS answer won't trigger a refresh.
 
@@ -80,7 +104,7 @@ HomeTunnel checks the active requests again after wake. Turning the switch off o
 
 ## NetBird and optional backup
 
-Assign an enabled all-domain nameserver to the laptop in NetBird. With home routing off, choose **Settings → Provider → NetBird**. Select the home exit network and its peer. Connect once from the menu, check your home public IP and DNS, then disconnect. Switch back to Tailscale to opt into **Use NetBird if Tailscale is offline**. See the [setup guide and limitations](Docs/NetBird.md).
+Assign an enabled all-domain nameserver to the laptop in NetBird. With home routing off, choose **Settings → Connection → Provider → NetBird**. Select the home exit network and its peer. Connect once from the menu, check your home public IP and DNS, then disconnect. Switch back to Tailscale to opt into **Use NetBird if Tailscale is offline**. See the [setup guide and limitations](Docs/NetBird.md).
 
 HomeTunnel automatically checks DNS for both manual and backup NetBird connections. If Tailscale DNS takes priority, HomeTunnel temporarily disables **Use Tailscale DNS settings** on the laptop and checks that macOS has switched to NetBird. Disconnecting restores the original preference. Leave HomeTunnel running to keep it managing DNS.
 
@@ -100,7 +124,7 @@ HomeTunnel waits for two matching readings, including after wake. Joining a list
 
 ### Sleep and connection recovery
 
-HomeTunnel checks your connection after wake and while the menu is closed. Clearing the exit in the provider on a steady, healthy connection leaves it off. During recovery after a network interruption, wake or provider outage, the menu shows **Reconnecting…**. HomeTunnel retries after 2, 5, 10, 20 and then every 30 seconds while the session is still wanted. A restored network path can trigger an earlier check. Turn the switch off to cancel recovery.
+HomeTunnel checks your connection after wake and while the menu is closed. Clearing the exit in the provider on a steady, healthy connection leaves it off. During recovery after a network interruption, wake or provider outage, the menu shows **Reconnecting…**. HomeTunnel retries after 2, 5, 10, 20 and then every 30 seconds while the session is still wanted. A restored network path can trigger an earlier check. Choose Off to cancel recovery.
 
 Auto-Connect waits for a confirmed match with your saved networks, even when you rejoin the same Wi-Fi. Manual sessions can resume independently of the list. Smart Routing checks the SSH forward after a network change and periodically while connected. Full Tunnel checks the selected exit and the system route. The usual provider and backup checks still apply. Traffic can go direct during recovery.
 
@@ -119,7 +143,7 @@ Run the packaged app to use Launch at Login and Location Services. The default a
 
 For a Developer ID release, set both `HOMETUNNEL_SIGN_IDENTITY` and `HOMETUNNEL_NOTARY_PROFILE` before running `Scripts/release.sh`. The latter names a saved notarytool Keychain profile. This opts into hardened runtime, secure timestamping and submission to Apple. The script staples the ticket, repackages the app and checks the extracted download with stapler and Gatekeeper. Leave the profile unset for local builds.
 
-The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. Run `.build/debug/HomeTunnel --check-panel` for a simulated menu and Settings check. Add `--reduce-motion` to exercise immediate transitions. Leave the popover in focus until Settings opens. Run `.build/debug/HomeTunnel --check-accessibility` to check control labels, open the Wi-Fi editor and test the Settings, Escape and Close shortcuts without changing VoiceOver settings.
+The tests simulate network changes and provider commands with isolated preferences. The preview command writes sample layouts to .build using fictional addresses and network names. On macOS 14.4 or later, `.build/debug/HomeTunnel --capture-ui` captures the debug app’s own sample windows with native materials. Run `.build/debug/HomeTunnel --check-panel` for a simulated menu and Settings check. Add `--reduce-motion` to exercise immediate transitions. Leave the popover in focus until Settings opens. Run `.build/debug/HomeTunnel --check-accessibility` to check control labels, open the Wi-Fi editor and test the Settings, Escape and Close shortcuts without changing VoiceOver settings.
 
 For the optional live routing test, quit HomeTunnel, start with both exits off and use a separate network such as a phone hotspot. Set `HOME_TAILSCALE_IPV4` to the private Tailscale address of the single approved exit. Set `HOME_PUBLIC_IPV4` to the home Mac’s independently measured public IPv4 address. The check briefly selects the exit and contacts ipify. It requires the expected home address and increased peer counters, then checks that the direct address, routes and default DNS servers return. If interrupted, check Tailscale manually.
 

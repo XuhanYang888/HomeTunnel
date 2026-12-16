@@ -15,6 +15,7 @@ final class SmartProxy: @unchecked Sendable {
     private let idleTimeout: TimeInterval
     private let domainReader: () -> LocalDomains
     private var domains: LocalDomains
+    private let testHost: String?
     private var sessions: [UUID: WebSession] = [:]
     private var cache = SmartCache()
     private var network = UUID()
@@ -22,9 +23,10 @@ final class SmartProxy: @unchecked Sendable {
     private var listening = false
     private var pending: CheckedContinuation<UInt16, Error>?
 
-    init(socket: String, user: uid_t = geteuid(), stagger: Double = 0.8, idleTimeout: TimeInterval = 600,
+    init(socket: String, testHost: String? = nil, user: uid_t = geteuid(), stagger: Double = 0.8, idleTimeout: TimeInterval = 600,
          domainReader: @escaping () -> LocalDomains = LocalDomains.current,
          direct: @escaping (String) -> NWEndpoint = { .hostPort(host: NWEndpoint.Host($0), port: .https) }) throws {
+        self.testHost = testHost
         self.user = user
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -150,6 +152,7 @@ final class SmartProxy: @unchecked Sendable {
         let id = UUID()
         let session = WebSession(client: client, relay: relay, direct: direct, stagger: stagger, queue: queue,
                                  idleTimeout: idleTimeout)
+        session.testHost = testHost
         session.permitsHome = { [weak self] in self?.domains.permits($0) == true }
         sessions[id] = session
         session.prefersHome = { [weak self] in self?.cache.prefersHome($0) == true }
@@ -184,6 +187,7 @@ private final class WebSession: @unchecked Sendable {
     private var committed = false
     private var closed = false
     private var rejecting = false
+    var testHost: String?
     var permitsHome: ((String) -> Bool)?
     private let idleTimeout: TimeInterval
     private var lastActivity = DispatchTime.now()
@@ -246,6 +250,14 @@ private final class WebSession: @unchecked Sendable {
             }
             self.buffer = Data(self.buffer[boundary.upperBound...])
             self.target = target
+            // A diagnostic listener serves one hostname and one path.
+            // Never report direct fallback as a successful home check.
+            if let testHost = self.testHost {
+                guard target.host == testHost else { self.reject("403 Forbidden"); return }
+                self.directFailed = true
+                self.attempt(home: true)
+                return
+            }
             let cached = target.canTryHome && self.prefersHome?(target.host) == true
             self.attempt(home: cached)
             self.queue.asyncAfter(deadline: .now() + self.stagger) { [weak self] in self?.attempt(home: !cached) }

@@ -121,6 +121,7 @@ final class Shortcut {
 final class Preferences: ObservableObject {
     static var bundled: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
     static var launchEnabled: Bool { bundled && SMAppService.mainApp.status == .enabled }
+    @Published var section: SettingsSection = .general
     @Published var login = Preferences.launchEnabled
     @Published var shortcutEnabled = false
     @Published var error: String?

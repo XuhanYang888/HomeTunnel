@@ -7,7 +7,7 @@ struct Landscape: View {
 
     var body: some View {
         Canvas { context, size in
-            context.scaleBy(x: size.width / 312, y: size.height / 144)
+            context.scaleBy(x: size.width / 312, y: size.height / 180)
             let dark = scheme == .dark
             func color(_ day: UInt32, _ evening: UInt32, _ dusk: UInt32) -> Color {
                 let n = night ? evening : (dark ? dusk : day)
@@ -62,6 +62,10 @@ struct Landscape: View {
             let lawn = color(0x387CAE, 0x23367C, 0x293E64)
             shape("0 123 m 76 142 125 106 199 104 c 257 101 273 114 312 117 c 312 144 l 0 144 l h", lawn)
             let shadow = color(0x224D7C, 0x142359, 0x162847)
+            // Extend the foreground beneath the floating mode selector.
+            rect(0, 143.5, 312, 37, shadow)
+            shape("94 144 m 139 144 l 115 161 106 169 102 180 c 14 180 l 38 167 75 157 94 144 c h",
+                  color(0xA6D9F6, 0x8296EF, 0x8298BF))
             // A small gabled house above the trail.
             rect(230, 69, 5, 17, shadow)
             rect(211, 89, 32, 16, color(0x92BEE3, 0x394A89, 0x617394))

@@ -13,13 +13,30 @@ public struct SmartDestination: Sendable {
     public var dnsRepairNode: String?
 }
 
+public struct DNSRepairReport: Sendable {
+    public enum Outcome: UInt8, Sendable {
+        case recovered = 1, unresolved, restoreFailed
+    }
+    public let id = UUID()
+    public let outcome: Outcome
+}
+
 public protocol SmartRoutingService: Sendable {
     func start(destination: SmartDestination, user: String) async throws
     func stop() async throws
     func recover() async throws
     func countIfHealthy() async -> Int?
     var homeDNS: HomeDNS { get async }
+    var lastRepair: DNSRepairReport? { get async }
+    func compareWebsite(_ site: Website) async throws -> [Website.Response]
     func clearCache() async
+}
+
+public extension SmartRoutingService {
+    var lastRepair: DNSRepairReport? { get async { nil } }
+    func compareWebsite(_ site: Website) async throws -> [Website.Response] {
+        throw TunnelError.message("The home relay isn’t available.")
+    }
 }
 
 /// Owns the three pieces of a session together. Publish the system setting
@@ -121,6 +138,25 @@ public actor SmartRouting: SmartRoutingService {
         }
         guard !changing, self.proxy === proxy, self.relay === relay else { return nil }
         return proxy.status.count
+    }
+
+    public var lastRepair: DNSRepairReport? { relay?.lastRepair }
+
+    public func compareWebsite(_ site: Website) async throws -> [Website.Response] {
+        guard let link = relay, await countIfHealthy() != nil, relay === link else {
+            throw TunnelError.message("Check the Smart Routing connection and try again.")
+        }
+        let test = try SmartProxy(socket: link.socket, testHost: site.host)
+        defer { test.stop() }
+        let port = try await test.start()
+        try Task.checkCancellation()
+        async let direct = site.request(path: .direct)
+        async let home = site.request(path: .home, port: port)
+        let results = try await [direct, home]
+        guard relay === link, await countIfHealthy() != nil, relay === link else {
+            throw TunnelError.message("The home connection changed. Test again.")
+        }
+        return results
     }
 
     public func clearCache() {

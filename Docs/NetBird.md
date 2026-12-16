@@ -6,8 +6,8 @@ HomeTunnel uses Tailscale by default. NetBird is optional and works as a manuall
 
 1. Install the [official NetBird client](https://netbird.io/download) on each Mac. Choose **Connect** and use the same NetBird account. Check that each Mac sees the other as connected. Keep sign-in and keys in NetBird.
 2. Open [NetBird Peers](https://app.netbird.io/peers), select the home Mac and click **Add Exit Node**. This makes it the [routing peer](https://docs.netbird.io/manage/networks/how-routing-peers-work) for an [exit node](https://docs.netbird.io/use-cases/remote-access/exit-nodes). Offer the exit to a group containing the laptop. Leave **Auto Apply** off. Grant access to the routing peer and follow the NetBird DNS guidance for an ALL-domain resolver. Check whether the DNS configuration also affects the direct connection.
-3. Disconnect existing exit nodes. In **HomeTunnel → Settings**, select **NetBird**. Choose the exit network and the matching home peer. HomeTunnel can pick a single available exit and peer automatically. Select explicitly if there are multiple options.
-4. Turn on the HomeTunnel switch. For a meaningful test, connect the laptop to an independent network such as a phone hotspot and leave the home Mac on home internet. Compare the laptop’s public address with the home Mac's. Check DNS and IPv6 separately. Confirm ordinary browsing works and that turning the switch off restores direct access.
+3. Disconnect existing exit nodes. In **HomeTunnel → Settings → Connection**, select **NetBird**. Choose the exit network and the matching home peer. HomeTunnel can pick a single available exit and peer automatically. Select explicitly if there are multiple options.
+4. Choose **Full** in the menu bar. For a meaningful test, connect the laptop to an independent network such as a phone hotspot and leave the home Mac on home internet. Compare the laptop’s public address with the home Mac's. Check DNS and IPv6 separately. Confirm ordinary browsing works and that choosing **Off** restores direct access.
 
 If HomeTunnel shows **On demand**, the peer is idle. When you request the exit, HomeTunnel sends two pings to the configured NetBird address, then confirms the peer identity and connection before switching routes. Opening the menu does not wake idle NetBird peers.
 
@@ -27,7 +27,7 @@ The DNS check covers the default macOS resolver. Apps with their own encrypted D
 
 ## Opt into backup
 
-After a successful NetBird connection through HomeTunnel, turn home routing off. Choose **Tailscale** in Settings and enable **Use NetBird if Tailscale is offline**. Leave both provider clients connected and keep their exit selections under HomeTunnel’s control.
+After a successful NetBird connection through HomeTunnel, turn home routing off. Choose **Tailscale** in **Settings → Connection** and enable **Use NetBird if Tailscale is offline**. Leave both provider clients connected and keep their exit selections under HomeTunnel’s control.
 
 - If Tailscale reports the saved exit offline twice, HomeTunnel checks the saved NetBird peer before attempting a switch. It releases an active Tailscale exit for fallback only if it selected that route in this session. A restart leaves an existing selection in place.
 - Fallback is one-way. After a successful switch, the menu identifies the NetBird backup. Turn it off to return to Tailscale for the next connection. Changing the home peer or exit disables automatic fallback.

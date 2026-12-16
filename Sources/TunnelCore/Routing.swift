@@ -102,15 +102,15 @@ public struct Routing: Sendable {
     /// Smart Routing uses only the mesh peer. Never select, release or
     /// replace an exit here. Require two offline reports before falling back.
     public func smartDestination(_ provider: Provider, id: String, backupID: String?,
-                                 trustedPrimary: String?) async throws -> SmartDestination {
+                                 trustedPrimary: String?, profile: String? = nil) async throws -> SmartDestination {
         let primary = client(provider)
         let first = try await primary.prepare(id: id)
-        guard first.activeID == nil, let home = first.home(savedID: id), home.available,
+        guard profile == nil || first.profileID == profile, first.activeID == nil, let home = first.home(savedID: id), home.available,
               let address = home.address else {
             throw TunnelError.message("Disconnect other exits and check your home device.")
         }
         try await requireIdle(provider.other)
-        guard await check(nil) else { throw TunnelError.message("Disconnect the current VPN exit to use Smart Routing.") }
+        try await waitForDirectRoute()
         if home.online {
             var alias: String?
             if provider == .netBird, let trustedPrimary,
@@ -122,7 +122,7 @@ public struct Routing: Sendable {
         guard provider == .tailscale, let backupID else { throw TunnelError.message("Your home device is offline.") }
         try await Task.sleep(for: .milliseconds(450))
         let second = try await primary.status()
-        guard second.activeID == nil, let same = second.home(savedID: id), same.available,
+        guard second.profileID == first.profileID, second.activeID == nil, let same = second.home(savedID: id), same.available,
               same.address == address else { throw CancellationError() }
         if same.online { return SmartDestination(provider: provider, status: second, address: address, alias: nil) }
         let spare = try await netBird.prepare(id: backupID)
@@ -257,13 +257,7 @@ public struct Routing: Sendable {
         }
     }
 
-    private func activate(_ provider: Provider, id: String, profile: String?) async throws -> Connection {
-        let target = client(provider)
-        let before = try await target.status()
-        guard before.activeID == nil, before.profileID == profile else {
-            throw TunnelError.message("The exit changed. Check \(provider.rawValue) before trying again.")
-        }
-        if provider == .netBird { try requireDNS(before) }
+    private func waitForDirectRoute() async throws {
         // A just-released tunnel can take a moment to disappear from the kernel.
         for retry in 0...4 {
             try Task.checkCancellation()
@@ -271,6 +265,16 @@ public struct Routing: Sendable {
             guard retry < 4 else { throw TunnelError.message("Another tunnel is routing traffic. Check your VPN settings.") }
             try await Task.sleep(for: .milliseconds(150))
         }
+    }
+
+    private func activate(_ provider: Provider, id: String, profile: String?) async throws -> Connection {
+        let target = client(provider)
+        let before = try await target.status()
+        guard before.activeID == nil, before.profileID == profile else {
+            throw TunnelError.message("The exit changed. Check \(provider.rawValue) before trying again.")
+        }
+        if provider == .netBird { try requireDNS(before) }
+        try await waitForDirectRoute()
         try await dns?.update(.finish)
         try Task.checkCancellation()
         do {

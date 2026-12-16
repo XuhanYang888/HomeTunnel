@@ -1,6 +1,29 @@
 #if DEBUG
 import SwiftUI
 import AppKit
+import ScreenCaptureKit
+
+/// Capture only the debug process's own sample windows. Unlike bitmap
+/// caching, this includes the native glass, split view and window chrome.
+@MainActor
+func captureWindow(_ window: NSWindow, file: String, dark: Bool) async throws {
+    guard #available(macOS 14.4, *) else { return }
+    window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    try await Task.sleep(for: .milliseconds(650))
+    let content = try await SCShareableContent.currentProcess
+    guard let sample = content.windows.first(where: { $0.windowID == window.windowNumber }) else {
+        throw CocoaError(.fileReadUnknown)
+    }
+    let filter = SCContentFilter(desktopIndependentWindow: sample)
+    let config = SCStreamConfiguration()
+    config.width = Int(sample.frame.width * 2)
+    config.height = Int(sample.frame.height * 2)
+    config.ignoreShadowsSingleWindow = true
+    config.showsCursor = false
+    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+    let path = URL(fileURLWithPath: ".build/live-\(file).png")
+    try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: path)
+}
 
 // Native switches take their active tint from the host window, even offscreen.
 private final class PreviewWindow: NSWindow {
@@ -57,11 +80,13 @@ func renderPreviews() {
             networks("networks-empty")
             model.previewNetworks(["Campus Wi-Fi", "Studio", "Phone Hotspot"])
             networks("networks")
+            model.preferences.section = .autoConnect
             snapshot(settings, "settings-selected", dark: false)
             snapshot(settings, "settings-selected-dark", dark: true)
             model.previewNetworks([String(repeating: "W", count: 32)] + (1...15).map { "Network \($0)" })
             networks("networks-long")
             model.previewSetup()
+            model.preferences.section = .connection
             snapshot(settings, "settings-netbird", dark: false)
             snapshot(settings, "settings-netbird-dark", dark: true)
             snapshot(settings.font(.system(size: 18)).controlSize(.large), "settings-large", dark: false)
@@ -73,6 +98,10 @@ func renderPreviews() {
                 .background(Color(nsColor: .windowBackgroundColor), in: frame)
                 .containerShape(frame)
             snapshot(smartPanel, "panel-smart", dark: true)
+            model.preferences.section = .diagnostics
+            snapshot(settings, "settings-health", dark: false)
+            snapshot(settings, "settings-health-dark", dark: true)
+            model.preferences.section = .smart
             snapshot(settings, "settings-smart", dark: false)
             model.previewSmart(dns: .repairing)
             snapshot(smartPanel, "panel-dns-repair", dark: false)
