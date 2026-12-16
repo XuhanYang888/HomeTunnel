@@ -131,8 +131,8 @@ struct Panel: View {
                         if model.awake { Capsule().fill(Color.accentColor).padding(1).allowsHitTesting(false) }
                     }
                     .accessibilityLabel("Keep Awake")
-                    .accessibilityHint("Prevents idle sleep until switched off or HomeTunnel quits. The display can still sleep.")
-                    .help("Prevent idle sleep until switched off or HomeTunnel quits. The display can still sleep.")
+                    .accessibilityHint(model.awakeMode.help)
+                    .help(model.awakeMode.help)
                 }
                 .padding(.trailing, 8).frame(minHeight: 38)
                 if let message = model.powerError {

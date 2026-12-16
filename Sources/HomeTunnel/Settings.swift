@@ -43,6 +43,18 @@ struct SettingsView: View {
                     }
                 }
                 .accessibilityLabel("Toggle home routing with Control Option H")
+                Divider()
+                HStack {
+                    Text("Keep Awake").accessibilityHidden(true)
+                    Spacer()
+                    Picker("Keep Awake", selection: Binding(get: { model.awakeMode }, set: { model.chooseAwakeMode($0) })) {
+                        ForEach(KeepAwake.Mode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 232)
+                    .help("Choose what stays awake when you turn on Keep Awake in the menu bar")
+                }
                 if model.mode == .full {
                     Divider()
                     Toggle(isOn: $model.showIP) {
@@ -53,6 +65,7 @@ struct SettingsView: View {
             } footer: {
                 VStack(alignment: .leading, spacing: 5) {
                     if let error = preferences.error { warning(error) }
+                    if let error = model.powerError { warning(error) }
                     if model.mode == .full { note("When enabled, opening the menu checks your IP via ipify.org.") }
                 }
             }

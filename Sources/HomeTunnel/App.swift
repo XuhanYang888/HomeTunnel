@@ -131,19 +131,20 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             checkSwitchLayout()
             return
         }
-        #endif
-        model.start()
-        #if DEBUG
         if CommandLine.arguments.contains("--check-awake") {
+            // No provider clients or network monitor during the power test.
             Task {
                 model.keepAwake(true)
                 guard model.awake && model.powerError == nil else { exit(1) }
-                try? await Task.sleep(for: .seconds(2))
+                let duration = CommandLine.arguments.contains("--idle-test") ? 140 : 3
+                try? await Task.sleep(for: .seconds(duration))
                 model.keepAwake(false)
                 exit(!model.awake && model.powerError == nil ? 0 : 1)
             }
+            return
         }
         #endif
+        model.start()
     }
 
     @objc private func woke() { model.wake() }
@@ -176,7 +177,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
 
     private func updateIcon() {
         let message = model.issue ?? model.automationWarning
-        let warning = message != nil
+        let warning = message != nil || model.powerError != nil
         let showProgress = !warning && (model.busy || model.reconnecting || model.checkingHomeDNS) && !wantsPanel && popover?.isShown != true
         let symbol: StatusIcon = showProgress ? .switching :
             (warning ? .warning : (model.active && !model.mayGoDirect ? .connected : .disconnected))
@@ -185,7 +186,7 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
             item.button?.image = symbol.image
         }
         let state = [model.title, message, model.mayGoDirect ? "Traffic may go direct" : nil,
-                     model.awake ? "Keep Awake is on" : nil].compactMap { $0 }.joined(separator: " · ")
+                     model.powerError ?? (model.awake ? "Keep Awake is on" : nil)].compactMap { $0 }.joined(separator: " · ")
         let tip = "HomeTunnel · \(state)\nOption-click to toggle"
         guard item.button?.toolTip != tip else { return }
         item.button?.toolTip = tip
@@ -405,6 +406,13 @@ extension HomeTunnel {
         try? await Task.sleep(for: .milliseconds(500))
         guard let panel = popover.contentViewController?.view, let window = panel.window else { exit(1) }
         verify(panel, ["Route internet through home", "Copy public IP", "Keep Awake", "Settings…", "Quit"])
+        for enabled in [true, false] {
+            guard let toggle = controls(panel)["Keep Awake"]?.first,
+                  toggle.accessibilityPerformPress?() == true else { print("Keep Awake action failed"); exit(1) }
+            try? await Task.sleep(for: .milliseconds(300))
+            guard model.awake == enabled, model.powerError == nil else { print("Keep Awake state failed"); exit(1) }
+        }
+        print("Keep Awake switch passed")
         model.previewSmart()
         try? await Task.sleep(for: .milliseconds(250))
         verify(panel, ["Smart Routing", "TLS replies via home", "Keep Awake", "Settings…", "Quit"])
@@ -416,7 +424,7 @@ extension HomeTunnel {
             print("Settings shortcut failed")
             exit(1)
         }
-        verify(form, ["Routing", "Provider", "Home device", "Launch at login", "Show public IP address",
+        verify(form, ["Routing", "Provider", "Home device", "Keep Awake", "Launch at login", "Show public IP address",
                       "Toggle home routing with Control Option H", "Connect on selected Wi-Fi networks",
                       "Choose Networks…"])
         model.previewSmart(dns: .repairing)

@@ -14,6 +14,9 @@ final class TunnelModel: ObservableObject {
     @Published private(set) var ipv6Warning = false
     @Published private(set) var awake = false
     @Published private(set) var powerError: String?
+    @Published private(set) var awakeMode: KeepAwake.Mode
+    private var wantsAwake = false
+    private var nextPowerCheck = ContinuousClock.now
     @Published private(set) var mode: RoutingMode
     @Published private(set) var sshUser: String
     @Published private(set) var homeConnections = 0
@@ -35,7 +38,7 @@ final class TunnelModel: ObservableObject {
 
     @Published private var smartConnected = false
     private let smart: any SmartRoutingService
-    private let power = KeepAwake()
+    private let power: KeepAwake
     private let defaults: UserDefaults
     private let wifi: any WiFiReading
     private let makeRouter: (String?) -> Routing
@@ -106,9 +109,12 @@ final class TunnelModel: ObservableObject {
 
     init(defaults: UserDefaults = .standard, wifi: (any WiFiReading)? = nil,
          smart: any SmartRoutingService = SmartRouting(), resumeSmart: Bool = false,
+         power: KeepAwake = KeepAwake(),
          readPublicIP: @escaping @Sendable () async throws -> String = { try await Tailscale.publicIP() },
          makeRouter: @escaping (String?) -> Routing = { Routing(peerID: $0) }) {
         self.defaults = defaults
+        self.power = power
+        awakeMode = KeepAwake.Mode(rawValue: defaults.string(forKey: "awakeMode") ?? "") ?? .macAndDisplay
         self.smart = smart
         self.readPublicIP = readPublicIP
         // Only a recent manual session may bypass Wi-Fi automation. Consume
@@ -170,8 +176,30 @@ final class TunnelModel: ObservableObject {
     }
 
     func keepAwake(_ enabled: Bool) {
-        powerError = power.set(enabled) ? nil : "macOS couldn’t change Keep Awake. Try again."
-        awake = power.enabled
+        wantsAwake = enabled
+        updatePower()
+        // An unsuccessful start mustn't silently activate on a later refresh.
+        if !awake { wantsAwake = false }
+    }
+
+    func chooseAwakeMode(_ mode: KeepAwake.Mode) {
+        guard mode != awakeMode else { return }
+        awakeMode = mode
+        defaults.set(mode.rawValue, forKey: "awakeMode")
+        if awake { updatePower() }
+    }
+
+    private func updatePower() {
+        let success = power.set(wantsAwake ? awakeMode : nil)
+        let message: String?
+        if success { message = nil }
+        else if !wantsAwake { message = "Keep Awake is still active. Try turning it off again." }
+        else if awakeMode == .macAndDisplay {
+            message = "macOS couldn’t keep both the Mac and display awake. Try again."
+        } else { message = "macOS couldn’t apply Mac Only. Try again." }
+        if awake != power.enabled { awake = power.enabled }
+        if powerError != message { powerError = message }
+        nextPowerCheck = .now + .seconds(30)
     }
 
     var needsExitSetup: Bool { provider == .netBird && status?.nodes.isEmpty == true }
@@ -357,6 +385,7 @@ final class TunnelModel: ObservableObject {
 
     func stop() async throws {
         stopping = true
+        keepAwake(false)
         cancelRecovery()
         monitor.cancel()
         networkChange?.cancel()
@@ -379,6 +408,7 @@ final class TunnelModel: ObservableObject {
 
     func wake() {
         sleeping = false
+        if awake { updatePower() }
         networkChanged()
     }
 
@@ -399,6 +429,7 @@ final class TunnelModel: ObservableObject {
         #if DEBUG
         if previewing { return }
         #endif
+        if visible && awake { updatePower() }
         if settings { settingsOpen = visible }
         else {
             open = visible
@@ -436,6 +467,7 @@ final class TunnelModel: ObservableObject {
 
     func refresh() async {
         guard !busy, !sleeping, !stopping else { return }
+        if awake && ContinuousClock.now >= nextPowerCheck { updatePower() }
         let version = revision
         let service = router
         do {

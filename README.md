@@ -15,7 +15,7 @@ Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routin
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in Settings. Turn the switch on to route through home.
 
-The [HomeTunnel 1.3.4 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.4/HomeTunnel-1.3.4-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.4/HomeTunnel-1.3.4-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.4-macOS-arm64.zip.sha256` there.
+The [HomeTunnel 1.3.5 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.5/HomeTunnel-1.3.5-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.3.5/HomeTunnel-1.3.5-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.3.5-macOS-arm64.zip.sha256` there.
 
 When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
 
@@ -74,7 +74,9 @@ If the menu says **Check home DNS**, verify the original account and DNS prefere
 
 ## Keep Awake
 
-Open the menu bar house and turn on **Keep Awake**. The Mac running HomeTunnel stays awake during inactivity until you turn it off or quit. The display can still sleep, and the Mac can still lock. Closing the lid, choosing Sleep or running out of power can put it to sleep. The switch starts off on each launch, works even when routing is unavailable, and never changes the home Mac.
+Open the menu bar house and turn on **Keep Awake**. By default, **Mac and Display** prevents idle sleep and keeps the screen from dimming or turning off due to inactivity. For background work, choose **Settings → General → Keep Awake → Mac Only** to let the display sleep on its usual timer. Changing the mode takes effect immediately. Keeping the display on uses more battery.
+
+HomeTunnel checks the active requests again after wake. Turning the switch off or quitting releases them. A normal launch remembers your mode and starts with the switch off. This feature works independently of routing and affects only the Mac running HomeTunnel. It doesn't override screen locking, closing the lid, choosing Sleep or low-battery sleep.
 
 ## NetBird and optional backup
 
