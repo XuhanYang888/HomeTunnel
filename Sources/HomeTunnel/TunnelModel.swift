@@ -933,6 +933,24 @@ final class TunnelModel: ObservableObject {
                 await switchSmart(enabled, origin: origin, id: id, afterStop: afterStop)
                 return
             }
+            // Do not release a working Full exit just to discover that
+            // the SSH key is locked or forwarding is unavailable. A later
+            // Off click still requests the original release.
+            if !enabled, pendingMode == .smart, let address = node?.address, node?.online == true {
+                do {
+                    let primary = backupReady ? defaults.string(forKey: "node") : nil
+                    let alias = await service.smartHostAlias(requested, trustedPrimary: primary)
+                    try await smart.checkAccess(address: address, user: sshUser, alias: alias)
+                    try Task.checkCancellation()
+                } catch {
+                    if pendingMode != nil {
+                        pendingMode = nil
+                        release = nil
+                        if !(error is CancellationError) { commandError = error.localizedDescription }
+                        return
+                    }
+                }
+            }
             do {
                 if enabled {
                     let result = try await service.connect(requested, id: id, backupID: backup,

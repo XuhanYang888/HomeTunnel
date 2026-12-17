@@ -39,6 +39,11 @@ private actor ReviewProvider: RoutingClient {
 }
 
 private actor ReviewSmart: SmartRoutingService {
+    var denyAccess = false
+    func lockKey() { denyAccess = true }
+    func checkAccess(address: String, user: String, alias: String?) throws {
+        if denyAccess { throw TunnelError.message("SSH login failed") }
+    }
     var homeDNS = HomeDNS.ready
     var lastRepair: DNSRepairReport?
     func repaired(_ outcome: DNSRepairReport.Outcome) {
@@ -404,6 +409,24 @@ private actor ReviewSmart: SmartRoutingService {
     f.model.toggle()
     try await f.observe()
     #expect(f.model.menuRoute == .smart && f.model.active)
+    await f.end()
+}
+
+@Test @MainActor func rejectedSmartLoginKeepsFullAndClearsPendingRelease() async throws {
+    let f = ReviewFixture()
+    try await f.observe()
+    try #require(f.model.active)
+    await f.smart.lockKey()
+    f.model.selectRoute(.smart)
+    try await f.observe()
+    try await f.observe()
+    #expect(f.model.menuRoute == .full && f.model.active && f.model.routeVerified)
+    #expect(!f.model.disconnectPending && f.model.issue == "SSH login failed")
+    #expect(await f.p.writes == [true])
+    #expect(await f.smart.count == 0)
+    f.model.selectRoute(.off)
+    try await f.observe()
+    #expect(await f.p.writes == [true, false])
     await f.end()
 }
 

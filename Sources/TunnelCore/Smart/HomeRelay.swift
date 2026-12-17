@@ -19,7 +19,8 @@ final class HomeRelay {
         socket = folder.appendingPathComponent("relay").path
     }
 
-    static func arguments(address: String, user: String, alias: String?, local: String, remote: String) throws -> [String] {
+    static func arguments(address: String, user: String, alias: String?, local: String, remote: String,
+                          identity: String? = dedicatedIdentity) throws -> [String] {
         guard validIP(address, family: AF_INET), alias.map({ validIP($0, family: AF_INET) }) ?? true,
               (1...64).contains(user.utf8.count), user.first != "-",
               user.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0)
@@ -29,11 +30,37 @@ final class HomeRelay {
         var args = ["-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                     "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=6", "-o", "ServerAliveInterval=10",
                     "-o", "ServerAliveCountMax=2", "-o", "ForwardAgent=no", "-o", "UpdateHostKeys=no"]
+        // -F /dev/null intentionally bypasses ssh_config. Let Apple's SSH
+        // unlock a saved key even after login starts an empty agent.
+        args += ["-o", "UseKeychain=yes"]
+        if let identity { args += ["-i", identity, "-o", "IdentitiesOnly=yes"] }
         if let alias { args += ["-o", "HostKeyAlias=" + alias] }
         // Only the fixed program and generated path reach the remote shell.
         let program = helper.replacingOccurrences(of: "'", with: "'\\''")
         return args + ["-L", local + ":" + remote, "-l", user, address,
                        "exec /usr/bin/python3 -I -u -c '" + program + "' " + remote]
+    }
+
+    private static var dedicatedIdentity: String? {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ssh/hometunnel_ed25519").path
+        return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    // Don't expose SSH output (hostnames, local paths or remote text) in
+    // the menu. Keep only a bounded diagnostic until the relay is ready.
+    static func startupError(_ diagnostic: Data) -> TunnelError {
+        let text = String(decoding: diagnostic, as: UTF8.self)
+        if text.contains("Host key verification failed") || text.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            return .message("Verify the home Mac’s SSH host key before using Smart Routing.")
+        }
+        if text.contains("Permission denied (") || text.contains("Too many authentication failures") {
+            return .message("SSH login failed. Check the home username and unlock your SSH key.")
+        }
+        if text.contains("Connection timed out") || text.contains("Connection refused") {
+            return .message("Can’t reach SSH. Check Remote Login on your home Mac.")
+        }
+        return .message("Check Remote Login, the SSH key and Python 3 on your home Mac.")
     }
 
     struct Greeting {
@@ -55,7 +82,8 @@ final class HomeRelay {
         process.arguments = try Self.arguments(address: address, user: user, alias: alias, local: socket, remote: remote)
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        let errors = Pipe()
+        process.standardError = errors
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         do {
@@ -63,15 +91,34 @@ final class HomeRelay {
             let deadline = ContinuousClock.now + .seconds(10)
             var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
             var greeting = Greeting()
-            while process.isRunning && ContinuousClock.now < deadline {
+            var diagnostic = Data()
+            var stderr = pollfd(fd: errors.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            while ContinuousClock.now < deadline {
                 try Task.checkCancellation()
+                let running = process.isRunning
+                if poll(&stderr, 1, 0) > 0 {
+                    let bytes = errors.fileHandleForReading.availableData
+                    diagnostic.append(bytes.prefix(8192 - diagnostic.count))
+                }
+                guard running else { break }
                 if poll(&descriptor, 1, 0) > 0 {
                     let bytes = output.fileHandleForReading.availableData
-                    if try greeting.receive(bytes) { return }
+                    if bytes.isEmpty {
+                        // EOF may race the final SSH error and exit status.
+                        try await Task.sleep(for: .milliseconds(50))
+                        continue
+                    }
+                    if try greeting.receive(bytes) {
+                        // Drain later warnings so a busy relay can't block SSH.
+                        errors.fileHandleForReading.readabilityHandler = { handle in
+                            if handle.availableData.isEmpty { handle.readabilityHandler = nil }
+                        }
+                        return
+                    }
                 }
                 try await Task.sleep(for: .milliseconds(50))
             }
-            throw TunnelError.message("Check Remote Login, the SSH key and Python 3 on your home Mac.")
+            throw Self.startupError(diagnostic)
         } catch {
             stop()
             throw error

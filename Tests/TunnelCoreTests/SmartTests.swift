@@ -47,11 +47,35 @@ private func target(_ authority: String) -> WebTarget? {
     let args = try arguments("100.64.0.2", "alex")
     #expect(args.contains("BatchMode=yes") && args.contains("StrictHostKeyChecking=yes"))
     #expect(args.contains("HostKeyAlias=100.64.0.1"))
+    #expect(args.contains("UseKeychain=yes"))
     #expect(args.contains("/tmp/first:/tmp/second"))
     #expect(!args.contains("-D") && !args.contains("-R"))
     #expect(throws: TunnelError.self) { try arguments("-V", "alex") }
     #expect(throws: TunnelError.self) { try arguments("100.64.0.2", "-p") }
     #expect(throws: TunnelError.self) { try arguments("100.64.0.2", "a b") }
+}
+
+@Test func dedicatedSSHKeyIsOptionalAndScoped() throws {
+    func arguments(_ identity: String?) throws -> [String] {
+        try HomeRelay.arguments(address: "100.64.0.2", user: "alex", alias: nil,
+                                local: "/tmp/a", remote: "/tmp/b", identity: identity)
+    }
+    let legacy = try arguments(nil)
+    #expect(!legacy.contains("-i") && !legacy.contains("IdentitiesOnly=yes"))
+    let dedicated = try arguments("/home/test/key with spaces")
+    let index = try #require(dedicated.firstIndex(of: "-i"))
+    #expect(dedicated[index + 1] == "/home/test/key with spaces")
+    #expect(dedicated.contains("IdentitiesOnly=yes") && dedicated.contains("ForwardAgent=no"))
+}
+
+@Test func relayErrorsNeverEchoPrivateSSHOutput() {
+    func error(_ detail: String) -> String {
+        HomeRelay.startupError(Data(("private.example: " + detail).utf8)).localizedDescription
+    }
+    #expect(error("Permission denied (publickey,password).").contains("SSH login failed"))
+    #expect(error("Host key verification failed.").contains("host key"))
+    #expect(error("Connection refused").contains("Remote Login"))
+    #expect(!error("unexpected response").contains("private.example"))
 }
 
 private final class ProxyFixture {
@@ -130,6 +154,7 @@ private final class ProxyFixture {
 }
 
 private actor FakeSmart: SmartRoutingService {
+    func checkAccess(address: String, user: String, alias: String?) {}
     var homeDNS = HomeDNS.ready
     var repairNode: String?
     func report(_ state: HomeDNS) { homeDNS = state }

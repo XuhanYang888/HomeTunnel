@@ -22,6 +22,7 @@ public struct DNSRepairReport: Sendable {
 }
 
 public protocol SmartRoutingService: Sendable {
+    func checkAccess(address: String, user: String, alias: String?) async throws
     func start(destination: SmartDestination, user: String) async throws
     func stop() async throws
     func recover() async throws
@@ -81,6 +82,15 @@ public actor SmartRouting: SmartRoutingService {
         await acquire()
         defer { release() }
         if proxy == nil && settings.needsRestore { try await restore() }
+    }
+
+    // Check both login and forwarding while Full is still in place. Keep
+    // this probe independent of proxy ownership and DNS repair permission.
+    public func checkAccess(address: String, user: String, alias: String?) async throws {
+        let link = HomeRelay()
+        defer { link.stop() }
+        try await link.start(address: address, user: user, alias: alias)
+        try await link.verifyForward()
     }
 
     public func start(destination: SmartDestination, user: String) async throws {

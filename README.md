@@ -15,7 +15,7 @@ Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routin
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in **Settings → Connection**. Select **Full** in the menu to route through home.
 
-The [HomeTunnel 1.4.0 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.0/HomeTunnel-1.4.0-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.0/HomeTunnel-1.4.0-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.4.0-macOS-arm64.zip.sha256` there.
+The [HomeTunnel 1.4.1 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.1/HomeTunnel-1.4.1-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.1/HomeTunnel-1.4.1-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.4.1-macOS-arm64.zip.sha256` there.
 
 When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
 
@@ -63,10 +63,16 @@ Use this mode to keep normal traffic on Wi-Fi and try home for individual HTTPS 
 2. From your laptop, verify the home Mac’s SSH host key before trusting it. Test key-based login to the device address in **Settings → Connection**. Replace `account` and `address` below with the home account name and the provider’s private IPv4 address.
 
    ```sh
-   ssh -F /dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -l account address '/usr/bin/python3 --version'
+   ssh -F /dev/null -o StrictHostKeyChecking=yes -o BatchMode=yes -o UseKeychain=yes -l account address '/usr/bin/python3 --version'
    ```
 
 3. Choose **Off**, open **Settings → Smart Routing**, and check **Home Mac username**. Select **Smart** in the menu bar. Auto-Connect also works with this mode.
+
+When switching from Full to Smart with the home device online, HomeTunnel checks SSH login and forwarding before releasing Full. If that check fails, Full stays on. A successful check still requires a brief return to direct Wi-Fi while the proxy starts.
+
+**If login fails after restarting the laptop**, check the username and run `ssh-add -l` in Terminal. HomeTunnel uses macOS SSH with Keychain support, strict host verification and no interactive prompts. It ignores custom SSH config files. Without a dedicated key, SSH uses its standard identity files and your agent.
+
+To use a dedicated key, create it once with `ssh-keygen -t ed25519 -f ~/.ssh/hometunnel_ed25519 -C HomeTunnel`. Choose a passphrase and keep the private key on the laptop. Authorize only the **public** file `~/.ssh/hometunnel_ed25519.pub` on the home account. Run `ssh-add --apple-use-keychain ~/.ssh/hometunnel_ed25519` on the laptop to save the passphrase in your login Keychain. HomeTunnel uses this key exclusively when the file exists. To test it with an empty agent, add `-i ~/.ssh/hometunnel_ed25519 -o IdentitiesOnly=yes -o IdentityAgent=none` before `-l` in the command above.
 
 Smart Routing uses a temporary HTTPS proxy on the laptop’s loopback interface. It needs a direct Wi-Fi connection and permission to change this network service’s proxy settings. It refuses to replace an existing proxy. The home helper uses private Unix sockets and runs for the SSH session. A DNS repair already underway can finish restoring the original preference after SSH closes. No service is installed on the home Mac. Both Tailscale and NetBird can carry SSH. A verified NetBird backup must present the same trusted home key as the Tailscale device when the primary address is available.
 

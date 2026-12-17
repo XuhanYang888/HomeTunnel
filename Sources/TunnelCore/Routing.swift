@@ -99,6 +99,12 @@ public struct Routing: Sendable {
         } catch TunnelError.inactive { return }
     }
 
+    public func smartHostAlias(_ provider: Provider, trustedPrimary: String?) async -> String? {
+        guard provider == .netBird, let trustedPrimary,
+              let ts = try? await tailscale.status() else { return nil }
+        return ts.home(savedID: trustedPrimary)?.address
+    }
+
     /// Smart Routing uses only the mesh peer. Never select, release or
     /// replace an exit here. Require two offline reports before falling back.
     public func smartDestination(_ provider: Provider, id: String, backupID: String?,
@@ -112,11 +118,7 @@ public struct Routing: Sendable {
         try await requireIdle(provider.other)
         try await waitForDirectRoute()
         if home.online {
-            var alias: String?
-            if provider == .netBird, let trustedPrimary,
-               let ts = try? await tailscale.status() {
-                alias = ts.home(savedID: trustedPrimary)?.address
-            }
+            let alias = await smartHostAlias(provider, trustedPrimary: trustedPrimary)
             return SmartDestination(provider: provider, status: first, address: address, alias: alias)
         }
         guard provider == .tailscale, let backupID else { throw TunnelError.message("Your home device is offline.") }
