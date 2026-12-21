@@ -64,7 +64,7 @@ struct Landscape: View {
             let shadow = color(0x224D7C, 0x142359, 0x162847)
             // Extend the foreground beneath the floating mode selector.
             rect(0, 143.5, 312, 37, shadow)
-            shape("94 144 m 139 144 l 115 161 106 169 102 180 c 14 180 l 38 167 75 157 94 144 c h",
+            shape("93 143.5 m 139 143.5 l 115 161 106 169 102 180 c 14 180 l 38 167 75 157 94 144 c h",
                   color(0xA6D9F6, 0x8296EF, 0x8298BF))
             // A small gabled house above the trail.
             rect(230, 69, 5, 17, shadow)

@@ -15,9 +15,28 @@ Full Tunnel is the default and needs no SSH setup. [Smart Routing](#smart-routin
 2. On the laptop, put Tailscale.app in /Applications. Download the ZIP from the [latest release](https://github.com/XuhanYang888/HomeTunnel/releases/latest), expand it and move HomeTunnel.app to your Applications folder. The prebuilt app requires Apple silicon and macOS 14 or later.
 3. Open HomeTunnel and click the house in the menu bar. If you have multiple exit nodes, choose your home Mac in **Settings → Connection**. Select **Full** in the menu to route through home.
 
-The [HomeTunnel 1.4.1 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.1/HomeTunnel-1.4.1-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.4.1/HomeTunnel-1.4.1-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.4.1-macOS-arm64.zip.sha256` there.
+The [HomeTunnel 1.5.0 download](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.5.0/HomeTunnel-1.5.0-macOS-arm64.zip) is ad hoc signed and has no Apple notarization. macOS may block the first launch. You can also [build from source](#build-and-verify). To verify the ZIP, save its [checksum file](https://github.com/XuhanYang888/HomeTunnel/releases/download/v1.5.0/HomeTunnel-1.5.0-macOS-arm64.zip.sha256) in the same folder and run `shasum -a 256 -c HomeTunnel-1.5.0-macOS-arm64.zip.sha256` there.
 
 When updating, turn off Smart Routing and wait for the proxy to clear before quitting HomeTunnel and replacing the app. Reopen HomeTunnel and allow Location Services again if macOS asks.
+
+## Desktop widgets
+
+After installing HomeTunnel in Applications and opening it once, Control-click the desktop, choose **Edit Widgets**, and search for **HomeTunnel**. You can also add widgets in Notification Center.
+
+- **Connection** shows the selected provider and routing status. The medium size also shows when the app updated the status and has a link to **Diagnostics**.
+- **Keep Awake** shows the elapsed time and whether HomeTunnel keeps the Mac or both the Mac and display awake.
+
+For desktop widgets that update directly with the running app, open **HomeTunnel → Settings → Widgets**. Choose **Small** or **Medium** for Connection or turn on the Keep Awake widget. Drag these widgets to move them. HomeTunnel saves their positions and hides them when you quit. Control-click one and choose **Remove Widget** to hide it. These are independent of the widgets you place through macOS.
+
+Click a widget to open the menu bar controls. You can change the route or Keep Awake there. Widget clicks never change these settings on their own.
+
+<p align="center">
+  <img src="Docs/Widgets.png" width="728" alt="Small and medium Connection widgets with a hillside house, Keep Awake with a coffee cup, and examples in dark and simplified appearances">
+</p>
+
+Widgets added through macOS show a snapshot. HomeTunnel requests updates when the state changes, but macOS schedules refreshes. Check the menu bar for current status before relying on a route. After 30 minutes without a fresh snapshot, the timeline prompts you to open the app. A closed app doesn't imply a Full exit was released.
+
+The sandboxed extension has read-only access to a single status file in `~/Library/Application Support/HomeTunnel/Widgets/`. It contains the routing state, provider, Keep Awake mode and timestamps. It excludes usernames, device names, network names, IP addresses, website history and keys.
 
 ## Using the app
 
@@ -143,9 +162,10 @@ Scripts/build.sh
 open dist/HomeTunnel.app
 swift test
 Scripts/preview.sh
+Scripts/preview-widgets.sh
 ```
 
-Run the packaged app to use Launch at Login and Location Services. The default ad hoc signature changes with the executable. macOS may ask for Location Services access again after an update even if HomeTunnel appears enabled in System Settings. If you have an Apple signing identity, you can use the same identity across builds by setting `HOMETUNNEL_SIGN_IDENTITY` to its name or fingerprint when running `Scripts/build.sh`.
+Run the packaged app to use desktop widgets, Launch at Login and Location Services. The build script compiles and signs the WidgetKit extension before signing the app. The widget preview script renders sample views to `.build/widgets.png` without reading your settings. The default ad hoc signature changes with the executable. macOS may ask for Location Services access again after an update even if HomeTunnel appears enabled in System Settings. If you have an Apple signing identity, you can use the same identity across builds by setting `HOMETUNNEL_SIGN_IDENTITY` to its name or fingerprint when running `Scripts/build.sh`.
 
 For a Developer ID release, set both `HOMETUNNEL_SIGN_IDENTITY` and `HOMETUNNEL_NOTARY_PROFILE` before running `Scripts/release.sh`. The latter names a saved notarytool Keychain profile. This opts into hardened runtime, secure timestamping and submission to Apple. The script staples the ticket, repackages the app and checks the extracted download with stapler and Gatekeeper. Leave the profile unset for local builds.
 

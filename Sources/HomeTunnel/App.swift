@@ -35,6 +35,9 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
     private let model = TunnelModel(resumeSmart: CommandLine.arguments.contains("--resume-smart-routing"))
     private var popover: NSPopover! = NSPopover()
     private var item: NSStatusItem!
+    private let widgets = WidgetPublisher()
+    private var desktop: DesktopWidgets?
+    private var pendingWidget: WidgetDestination?
     private var observer: AnyCancellable?
     private var settings: NSWindow?
     private var wantsPanel = false
@@ -102,7 +105,11 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         // Keep the host inside AppKit's visible content rectangle. Full-size
         // content extends under the arrow and the clipped edges of the glass.
         popover.contentViewController = controller
-        observer = model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in self?.updateIcon() }
+        observer = model.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self else { return }
+            self.updateIcon()
+            self.widgets.changed(self.model)
+        }
         model.preferences.shortcut.action = { [weak self] in self?.quickSwitch() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(woke),
                                                          name: NSWorkspace.didWakeNotification, object: nil)
@@ -150,12 +157,36 @@ final class HomeTunnel: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWi
         }
         #endif
         model.start()
+        if Bundle.main.bundleIdentifier == "app.hometunnel.mac" {
+            widgets.start(model)
+            desktop = DesktopWidgets(model.preferences, publisher: widgets) { [weak self] in self?.openWidget($0) }
+        }
+        if let pendingWidget { openWidget(pendingWidget) }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        // URLs can come from any app. Navigation only, never a route or power change.
+        guard let url = urls.first, let destination = WidgetDestination(rawValue: url.absoluteString) else { return }
+        if item == nil { pendingWidget = destination }
+        else { openWidget(destination) }
+    }
+
+    private func openWidget(_ destination: WidgetDestination) {
+        pendingWidget = nil
+        switch destination {
+        case .controls: setPanelVisible(true)
+        case .diagnostics:
+            model.preferences.section = .diagnostics
+            showSettings()
+        }
     }
 
     @objc private func woke() { model.wake() }
     @objc private func sleeping() { model.willSleep() }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        desktop = nil
+        widgets.close()
         model.keepAwake(false)
         // Release AppKit's popover window before the app closes its own windows.
         stopWatchingClicks()
@@ -470,6 +501,9 @@ extension HomeTunnel {
         model.preferences.section = .smart
         try? await Task.sleep(for: .milliseconds(350))
         verify(form, ["Home Mac SSH username", "Automatically repair home DNS"])
+        model.preferences.section = .widgets
+        try? await Task.sleep(for: .milliseconds(350))
+        verify(form, ["Connection widget", "Keep Awake widget"])
         model.preferences.section = .diagnostics
         try? await Task.sleep(for: .milliseconds(350))
         verify(form, ["Repair History…", "Website hostname", "Test"])

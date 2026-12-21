@@ -33,8 +33,12 @@ if [[ -n "$profile" ]]; then
 fi
 diff -r HomeTunnel.app "$copy"
 test "$(lipo -archs "$copy/Contents/MacOS/HomeTunnel")" = "$arch"
+widget="$copy/Contents/PlugIns/HomeTunnelWidgets.appex"
+codesign --verify --strict --verbose "$widget"
+test "$(lipo -archs "$widget/Contents/MacOS/HomeTunnelWidgets")" = "$arch"
 for key in CFBundleShortVersionString CFBundleVersion; do
     test "$(plutil -extract "$key" raw "$copy/Contents/Info.plist")" = "$(plutil -extract "$key" raw ../Resources/Info.plist)"
+    test "$(plutil -extract "$key" raw "$widget/Contents/Info.plist")" = "$(plutil -extract "$key" raw ../Resources/Info.plist)"
 done
 mv "$stage/$archive" "$archive"
 shasum -a 256 "$archive" > "$archive.sha256"

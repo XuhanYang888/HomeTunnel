@@ -9,6 +9,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case connection = "Connection"
     case smart = "Smart Routing"
     case autoConnect = "Auto-Connect"
+    case widgets = "Widgets"
     case diagnostics = "Diagnostics"
 
     var id: Self { self }
@@ -18,6 +19,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .connection: "house.fill"
         case .smart: "arrow.triangle.branch"
         case .autoConnect: "wifi"
+        case .widgets: "rectangle.3.group.fill"
         case .diagnostics: "waveform.path.ecg"
         }
     }
@@ -28,6 +30,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
         case .connection: .blue
         case .smart: .indigo
         case .autoConnect: .teal
+        case .widgets: .purple
         case .diagnostics: .green
         }
     }
@@ -85,6 +88,7 @@ struct SettingsView: View {
             case .connection: connection
             case .smart: smart
             case .autoConnect: autoConnect
+            case .widgets: widgets
             case .diagnostics: DiagnosticsView(model: model)
             }
         }
@@ -135,6 +139,36 @@ struct SettingsView: View {
         } footer: {
             if let error = model.powerError { warning(error) }
             note("With Full Tunnel selected, showing your address checks ipify.org when you open the menu.")
+        }
+    }
+
+    private var widgets: some View {
+        VStack(spacing: 18) {
+            HStack(spacing: 18) {
+                ForEach([false, true], id: \.self) { coffee in
+                    let sample = WidgetSnapshot(route: .smart, network: .tailscale,
+                                                power: .off, updated: .now)
+                    DesktopFace(face: WidgetFace(snapshot: sample, coffee: coffee, wide: false))
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            settingsGroup("Show on Desktop") {
+                HStack {
+                    Text("Connection").accessibilityHidden(true)
+                    Spacer()
+                    Picker("Connection widget", selection: $preferences.connectionWidget) {
+                        ForEach(DesktopSize.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(width: 232)
+                }
+                Divider()
+                Toggle(isOn: $preferences.awakeWidget) {
+                    Text("Keep Awake").frame(maxWidth: .infinity, alignment: .leading)
+                }.accessibilityLabel("Keep Awake widget")
+            } footer: {
+                note("Drag a widget to move it. Click to open the menu bar controls. These widgets stay on the desktop while HomeTunnel is running.")
+            }
         }
     }
 
